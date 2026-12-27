@@ -86,9 +86,9 @@ static bool g_bgOnly = false;              // clean backdrop pass: draw page con
 // data\PopupGlass.ini).  Kept out of Config on purpose so tuning a menu
 // never changes the lock-screen host ABI or rewrites its LiquidGlass.ini.
 struct PopupGlassParams {
-    int blur = 4, refract = 58, bend = 24, dispersion = 6, height = 5, edge = 9;
-    int tint = 5, tintDark = 8, lift = 112, bias = 0, rimLight = 180, rimDark = 24, rimWidth = 22;
-    int glare = 4, top = 8, dim = 7;
+    int blur = 6, refract = 29, bend = 25, dispersion = 0, height = 0, edge = 5;
+    int tint = 0, tintDark = 8, lift = 154, bias = 0, rimLight = 32, rimDark = 0, rimWidth = 3;
+    int glare = 4, top = 8, dim = 0;
 };
 static PopupGlassParams g_pg;
 static bool g_pgLoaded = false, g_pgDirty = false;

@@ -72,9 +72,9 @@ struct Config {
 
     int fg_edge = 5;          // 输入框边缘折射宽度(px)：与时钟 glass_edge 同一套模型（外圈折射环 + 内圈高斯模糊柔和过渡）；0=旧的高度场(bevel = fg_height*2.5)
     // 设置窗口搜索框的浅色液态玻璃（独立材质 sg_*，只影响搜索框，不参与锁屏快速调参）
-    int sg_blur = 3, sg_refract = 50, sg_bend = 20, sg_dispersion = 0, sg_height = 5, sg_edge = 5;
-    int sg_tint = 0, sg_tint_dark = 5, sg_lift = 120, sg_bias = 0;
-    int sg_rim_light = 140, sg_glare = 0, sg_top = 7;
+    int sg_blur = 5, sg_refract = 9, sg_bend = 5, sg_dispersion = 0, sg_height = 0, sg_edge = 16;
+    int sg_tint = 0, sg_tint_dark = 0, sg_lift = 139, sg_bias = 0;
+    int sg_rim_light = 21, sg_glare = 0, sg_top = 0;
     // 深色输入框玻璃（自动优先暗色 / theme_field=1）：通透烟熏玻璃 + 背景色柔光边（独立于浅色玻璃）
     int fgd_dim = 12;          // 压暗程度 %：实际亮度乘子 = 1 - fgd_dim/100（0=不压暗最通透，100=全黑）
     int fgd_rim = 45;          // 边缘亮色强度 %
