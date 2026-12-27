@@ -29,7 +29,7 @@
 - 系统要求：64 位 Windows 10 / 11。
 - 设置程序为 `MacLockScreenConfig.exe`；守护服务会按需启动锁屏宿主 `MacLockScreen.exe`。
 - 解锁密码由 Windows 原生校验，本软件不保存密码。
-- 若需紧急恢复 Windows 原生锁屏，请以管理员身份运行 `scripts\restore-native.bat`或在设置里关闭服务。
+- 若需紧急恢复 Windows 原生锁屏，请以管理员身份运行 `scripts\restore-native.bat`,或在设置里关闭服务。
 
 ## 声明
 
