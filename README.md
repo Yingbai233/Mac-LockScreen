@@ -47,6 +47,16 @@
 
 ## English
 
+### Overview
+
+- Mac-LockScreen is a macOS-style lock screen replacement for Windows 10/11.
+
+### Features
+
+- macOS-style liquid glass clock interface
+- Supports dynamic wallpapers from Wallpaper Engine
+- Small package size, easy to install and use
+
 ### Usage
 
 - Double-click `MacLockScreenConfig.exe` to open Settings, where you can customize the lock screen style, wallpaper, fonts, language, and more.
@@ -67,6 +77,12 @@
 - The settings app is `MacLockScreenConfig.exe`. The guard service starts the lock-screen host `MacLockScreen.exe` on demand.
 - Unlock passwords are verified natively by Windows. This software does not store passwords.
 - To urgently restore the native Windows lock screen, run `scripts\restore-native.bat` as administrator, or turn off the service in Settings.
+
+### Disclaimer
+
+- Modifying the Windows sign-in interface involves certain system risks; please assess them at your own discretion.
+- By using this project, you acknowledge and accept the associated risks yourself.
+- This project is not affiliated with Apple Inc. in any way.
 
 ### Projects Used
 
