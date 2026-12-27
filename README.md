@@ -1,5 +1,7 @@
 # Mac-LockScreen
 
+简体中文 | [English](#english)
+
 ## 使用方式
 
 - 双击 `MacLockScreenConfig.exe` 打开设置，可调整锁屏样式、壁纸、字体、语言等。
@@ -26,3 +28,32 @@
 - [0kzh/glisse](https://github.com/0kzh/glisse)（MIT）：液态玻璃控件参考与实验性集成。
 - [SeaSinvo/PhigrOSLock](https://github.com/SeaSinvo/PhigrOSLock)（MIT）：设计思路和实现方式基础
 - [zagnut531/macOS-26-Icons](https://github.com/zagnut531/macOS-26-Icons)：设置侧栏图标素材。
+
+## English
+
+### Usage
+
+- Double-click `MacLockScreenConfig.exe` to open Settings, where you can customize the lock screen style, wallpaper, fonts, language, and more.
+- Press `Win + L` to lock your PC and see the result. While the lock screen is showing, press `Esc` to return to the native Windows sign-in screen.
+- In Settings, go to **About → Software Service** and click **Start Service** or **Stop Service** to enable or disable the Mac-LockScreen lock screen.
+- Appearance settings are stored in `config.ini` in the root directory.
+
+### Installation
+
+- Portable: Download `Mac-LockScreen-v1.0.0-win-x64.zip` from GitHub Releases and extract it to a permanent folder.
+- Double-click `MacLockScreenConfig.exe`, go to **About → Software Service**, click **Start Service**, and allow administrator privileges. No installation script is required.
+- To move the folder, stop the service first, move the folder, and then start the service again.
+- To uninstall, stop the service first, then delete the entire folder.
+
+### How It Runs
+
+- System requirements: 64-bit Windows 10 or 11.
+- The settings app is `MacLockScreenConfig.exe`. The guard service starts the lock-screen host `MacLockScreen.exe` on demand.
+- Unlock passwords are verified natively by Windows. This software does not store passwords.
+- To urgently restore the native Windows lock screen, run `scripts\restore-native.bat` as administrator, or turn off the service in Settings.
+
+### Projects Used
+
+- [0kzh/glisse](https://github.com/0kzh/glisse) (MIT): Reference for liquid glass controls and experimental integration.
+- [SeaSinvo/PhigrOSLock](https://github.com/SeaSinvo/PhigrOSLock) (MIT): Foundational design ideas and implementation approach.
+- [zagnut531/macOS-26-Icons](https://github.com/zagnut531/macOS-26-Icons): Icon assets for the settings sidebar.
