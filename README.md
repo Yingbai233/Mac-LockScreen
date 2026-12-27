@@ -9,7 +9,7 @@
 - MacOS样式液态玻璃时钟界面
 - 支持使用WallpaperEngine的动态壁纸
 - 包体体积小,安装使用便捷
-- 
+  
 ## 使用 方式
 
 - 双击 `MacLockScreenConfig.exe` 打开设置，可调整锁屏样式、壁纸、字体、语言等。
@@ -30,6 +30,14 @@
 - 设置程序为 `MacLockScreenConfig.exe`；守护服务会按需启动锁屏宿主 `MacLockScreen.exe`。
 - 解锁密码由 Windows 原生校验，本软件不保存密码。
 - 若需紧急恢复 Windows 原生锁屏，请以管理员身份运行 `scripts\restore-native.bat`或在设置里关闭服务。
+
+## 声明
+
+* 修改 Windows 登录界面存在一定系统风险，请自行评估；
+
+* 使用本项目即表示你了解并自行承担相关风险。
+
+* 本项目与Apple（苹果）公司无任何关联
 
 ## 使用项目
 
