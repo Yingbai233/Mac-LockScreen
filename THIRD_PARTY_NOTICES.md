@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Mac-LockScreen 自身代码以根目录 `LICENSE` 中的 The Unlicense 发布。以下第三方项目、素材和 SDK 仍归各自权利人所有，并适用其各自条款；The Unlicense 不覆盖它们。
+Mac-LockScreen 自身代码以根目录 `LICENSE` 中的 MIT License 发布。以下第三方项目、素材和 SDK 仍归各自权利人所有，并适用其各自条款；本项目自身的 MIT License 不覆盖它们。
 
 ## PhigrOSLock
 
@@ -43,4 +43,4 @@ SOFTWARE.
 
 - 来源：<https://github.com/zagnut531/macOS-26-Icons>
 - 用途：设置侧栏图标；图标像素嵌入 `src/configui/sidebar_icons.inc`。
-- 说明：上游仓库由作者从 macOS 导出图标，未声明开源许可。相关图标及商标权利归原作者和权利人所有，不在本项目的 The Unlicense 授权范围内。
+- 说明：上游仓库由作者从 macOS 导出图标，未声明开源许可。相关图标及商标权利归原作者和权利人所有，不在本项目自身的 MIT License 授权范围内。
