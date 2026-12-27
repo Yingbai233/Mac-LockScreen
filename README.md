@@ -24,5 +24,5 @@
 ## 使用项目
 
 - [0kzh/glisse](https://github.com/0kzh/glisse)（MIT）：液态玻璃控件参考与实验性集成。
-- [Yingbai233/PhigrOSLock](https://github.com/Yingbai233/PhigrOSLock)（MIT）：凭据提供程序与守护服务基础。
+- [SeaSinvo/PhigrOSLock](https://github.com/SeaSinvo/PhigrOSLock)（MIT）：设计思路和实现方式基础
 - [zagnut531/macOS-26-Icons](https://github.com/zagnut531/macOS-26-Icons)：设置侧栏图标素材。
