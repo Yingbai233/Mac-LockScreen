@@ -2,7 +2,15 @@
 
 简体中文 | [English](#english)
 
-## 使用方式
+## 软件介绍
+- Mac-LockScreen是一款适用于Windows10/11的MacOS样式锁屏替换软件
+
+## 特点
+- MacOS样式液态玻璃时钟界面
+- 支持使用WallpaperEngine的动态壁纸
+- 包体体积小,安装使用便捷
+- 
+## 使用 方式
 
 - 双击 `MacLockScreenConfig.exe` 打开设置，可调整锁屏样式、壁纸、字体、语言等。
 - 按 `Win + L` 锁定电脑查看效果；锁屏时按 `Esc` 返回 Windows 原生登录界面。
