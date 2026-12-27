@@ -1,0 +1,21 @@
+# Build outputs and local development state
+/build/
+/dist/
+/assets/
+/docs/
+/web/
+/glisse_ui/
+/src/we/
+/cp_probe/
+*.exe
+*.pdb
+*.obj
+*.log
+*.ilk
+*.tmp
+
+# Per-machine configuration and runtime state
+/config.ini
+/DebugUi.ini
+/data/
+**/node_modules/
