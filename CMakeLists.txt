@@ -62,11 +62,11 @@ add_executable(MacLockScreenGuard WIN32
 target_link_libraries(MacLockScreenGuard PRIVATE wtsapi32 advapi32)
 
 # ---------------------------------------------------------------- configuration app
-add_executable(MacLockScreenConfig WIN32
+add_executable(MacLockScreenSetting WIN32
   src/configui/main.cpp
 )
-target_include_directories(MacLockScreenConfig PRIVATE ${CMAKE_SOURCE_DIR}/third_party/webview2/include)
-target_link_libraries(MacLockScreenConfig PRIVATE mls_common d2d1 dwrite d3d11 dxgi dxguid comctl32 shell32 ole32
+target_include_directories(MacLockScreenSetting PRIVATE ${CMAKE_SOURCE_DIR}/third_party/webview2/include)
+target_link_libraries(MacLockScreenSetting PRIVATE mls_common d2d1 dwrite d3d11 dxgi dxguid comctl32 shell32 ole32
   ${CMAKE_SOURCE_DIR}/third_party/webview2/x64/WebView2LoaderStatic.lib)
 
 # ---------------------------------------------------------------- optional wallpaper engine capture helper

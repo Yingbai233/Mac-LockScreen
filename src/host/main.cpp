@@ -873,7 +873,8 @@ void OnLiveConfigChanged() {
                       ne(prev.glass_bias, g_cfg.glass_bias) || ne(prev.glass_dark, g_cfg.glass_dark) ||
                       ne(prev.glass_rim_light, g_cfg.glass_rim_light) || ne(prev.glass_rim_base, g_cfg.glass_rim_base) ||
                       ne(prev.glass_rim_spec, g_cfg.glass_rim_spec) || ne(prev.glass_rim_dark, g_cfg.glass_rim_dark) ||
-                      ne(prev.glass_glare, g_cfg.glass_glare) || ne(prev.glass_top, g_cfg.glass_top);
+                      ne(prev.glass_glare, g_cfg.glass_glare) || ne(prev.glass_top, g_cfg.glass_top) ||
+                      ne(prev.date_blur, g_cfg.date_blur) || ne(prev.date_white_mask, g_cfg.date_white_mask);
     bool chFgMat = ne(prev.fg_blur, g_cfg.fg_blur) || ne(prev.fg_refract, g_cfg.fg_refract) || ne(prev.fg_bend, g_cfg.fg_bend) ||
                    ne(prev.fg_dispersion, g_cfg.fg_dispersion) || ne(prev.fg_height, g_cfg.fg_height) || ne(prev.fg_rim, g_cfg.fg_rim) ||
                    ne(prev.fg_tint, g_cfg.fg_tint) || ne(prev.fg_tint_dark, g_cfg.fg_tint_dark) || ne(prev.fg_lift, g_cfg.fg_lift) ||

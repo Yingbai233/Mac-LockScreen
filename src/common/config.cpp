@@ -137,60 +137,41 @@ Config Config::Load(const std::wstring& path) {
             else if (key == L"theme_field") c.theme_field = ParseInt(val, c.theme_field, 0, 1);
             else if (key == L"theme_text") c.theme_text = ParseInt(val, c.theme_text, 0, 1);
             else if (key == L"auto_invert") { /* forced on: colours always auto-invert */ }
-            else if (key == L"glass_blur") c.glass_blur = ParseInt(val, c.glass_blur, 0, 40);
-            else if (key == L"glass_refract") c.glass_refract = ParseInt(val, c.glass_refract, 0, 100);
+            else if (key == L"glass_refract") c.glass_refract = ParseInt(val, c.glass_refract, 0, 150);
             else if (key == L"glass_bend") c.glass_bend = ParseInt(val, c.glass_bend, 0, 80);
             else if (key == L"glass_dispersion") c.glass_dispersion = ParseInt(val, c.glass_dispersion, 0, 100);
-    else if (key == L"glass_height") c.glass_height = ParseInt(val, c.glass_height, 0, 24);
-    else if (key == L"glass_edge") c.glass_edge = ParseInt(val, c.glass_edge, 0, 60);
-    else if (key == L"glass_rim") c.glass_rim = ParseInt(val, c.glass_rim, 0, 80);
-            else if (key == L"glass_tint") c.glass_tint = ParseInt(val, c.glass_tint, 0, 60);
-            else if (key == L"glass_tint_dark") c.glass_tint_dark = ParseInt(val, c.glass_tint_dark, 0, 60);
+            else if (key == L"glass_blur") c.glass_blur = ParseInt(val, c.glass_blur, 0, 40);
+            else if (key == L"glass_edge") c.glass_edge = ParseInt(val, c.glass_edge, 0, 60);
+            else if (key == L"glass_rim") c.glass_rim = ParseInt(val, c.glass_rim, 0, 80);
             else if (key == L"glass_lift") c.glass_lift = ParseInt(val, c.glass_lift, 0, 400);
             else if (key == L"glass_dark") c.glass_dark = ParseInt(val, c.glass_dark, 0, 100);
             else if (key == L"glass_bias") c.glass_bias = ParseInt(val, c.glass_bias, 0, 30);
             else if (key == L"glass_rim_light") c.glass_rim_light = ParseInt(val, c.glass_rim_light, 0, 300);
-            else if (key == L"glass_rim_base") c.glass_rim_base = ParseInt(val, c.glass_rim_base, 0, 100);
-            else if (key == L"glass_rim_spec") c.glass_rim_spec = ParseInt(val, c.glass_rim_spec, 0, 300);
-            else if (key == L"glass_rim_dark") c.glass_rim_dark = ParseInt(val, c.glass_rim_dark, 0, 100);
-            else if (key == L"glass_glare") c.glass_glare = ParseInt(val, c.glass_glare, 0, 50);
-            else if (key == L"glass_top") c.glass_top = ParseInt(val, c.glass_top, 0, 50);
             else if (key == L"glass_refresh_ms") c.glass_refresh_ms = ParseInt(val, c.glass_refresh_ms, 0, 500);
-            else if (key == L"fg_blur") { c.fg_blur = ParseInt(val, c.fg_blur, 0, 40); hasFg = true; }
-            else if (key == L"fg_refract") { c.fg_refract = ParseInt(val, c.fg_refract, 0, 100); hasFg = true; }
+            else if (key == L"fg_refract") { c.fg_refract = ParseInt(val, c.fg_refract, 0, 150); hasFg = true; }
             else if (key == L"fg_bend") { c.fg_bend = ParseInt(val, c.fg_bend, 0, 80); hasFg = true; }
             else if (key == L"fg_dispersion") { c.fg_dispersion = ParseInt(val, c.fg_dispersion, 0, 100); hasFg = true; }
-            else if (key == L"fg_height") { c.fg_height = ParseInt(val, c.fg_height, 0, 24); hasFg = true; }
+            else if (key == L"fg_blur") { c.fg_blur = ParseInt(val, c.fg_blur, 0, 40); hasFg = true; }
             else if (key == L"fg_rim") { c.fg_rim = ParseInt(val, c.fg_rim, 0, 80); hasFg = true; }
-            else if (key == L"fg_tint") { c.fg_tint = ParseInt(val, c.fg_tint, 0, 60); hasFg = true; }
-            else if (key == L"fg_tint_dark") { c.fg_tint_dark = ParseInt(val, c.fg_tint_dark, 0, 60); hasFg = true; }
             else if (key == L"fg_lift") { c.fg_lift = ParseInt(val, c.fg_lift, 0, 400); hasFg = true; }
             else if (key == L"fg_bias") { c.fg_bias = ParseInt(val, c.fg_bias, 0, 30); hasFg = true; }
             else if (key == L"fg_dark") { c.fg_dark = ParseInt(val, c.fg_dark, 0, 100); hasFg = true; }
             else if (key == L"fg_rim_light") { c.fg_rim_light = ParseInt(val, c.fg_rim_light, 0, 300); hasFg = true; }
-            else if (key == L"fg_rim_base") { c.fg_rim_base = ParseInt(val, c.fg_rim_base, 0, 100); hasFg = true; }
-            else if (key == L"fg_rim_spec") { c.fg_rim_spec = ParseInt(val, c.fg_rim_spec, 0, 300); hasFg = true; }
-            else if (key == L"fg_rim_dark") { c.fg_rim_dark = ParseInt(val, c.fg_rim_dark, 0, 100); hasFg = true; }
-            else if (key == L"fg_glare") { c.fg_glare = ParseInt(val, c.fg_glare, 0, 50); hasFg = true; }
-            else if (key == L"fg_top") { c.fg_top = ParseInt(val, c.fg_top, 0, 50); hasFg = true; }
         else if (key == L"fg_edge") c.fg_edge = ParseInt(val, c.fg_edge, 0, 60);
         else if (key == L"sg_blur") c.sg_blur = ParseInt(val, c.sg_blur, 0, 40);
-        else if (key == L"sg_refract") c.sg_refract = ParseInt(val, c.sg_refract, 0, 100);
+        else if (key == L"sg_refract") c.sg_refract = ParseInt(val, c.sg_refract, 0, 150);
         else if (key == L"sg_bend") c.sg_bend = ParseInt(val, c.sg_bend, 0, 80);
         else if (key == L"sg_dispersion") c.sg_dispersion = ParseInt(val, c.sg_dispersion, 0, 100);
-        else if (key == L"sg_height") c.sg_height = ParseInt(val, c.sg_height, 0, 24);
         else if (key == L"sg_edge") c.sg_edge = ParseInt(val, c.sg_edge, 0, 60);
-        else if (key == L"sg_tint") c.sg_tint = ParseInt(val, c.sg_tint, 0, 60);
-        else if (key == L"sg_tint_dark") c.sg_tint_dark = ParseInt(val, c.sg_tint_dark, 0, 60);
         else if (key == L"sg_lift") c.sg_lift = ParseInt(val, c.sg_lift, 0, 400);
         else if (key == L"sg_bias") c.sg_bias = ParseInt(val, c.sg_bias, 0, 30);
         else if (key == L"sg_rim_light") c.sg_rim_light = ParseInt(val, c.sg_rim_light, 0, 300);
-        else if (key == L"sg_glare") c.sg_glare = ParseInt(val, c.sg_glare, 0, 50);
-        else if (key == L"sg_top") c.sg_top = ParseInt(val, c.sg_top, 0, 50);
         else if (key == L"fgd_dim") c.fgd_dim = ParseInt(val, c.fgd_dim, 0, 100);
         else if (key == L"fgd_rim") c.fgd_rim = ParseInt(val, c.fgd_rim, 0, 300);
         else if (key == L"fgd_rim_soft") c.fgd_rim_soft = ParseInt(val, c.fgd_rim_soft, 20, 600);
         else if (key == L"fgd_rim_sat") c.fgd_rim_sat = ParseInt(val, c.fgd_rim_sat, 0, 600);
+        else if (key == L"date_blur") c.date_blur = ParseInt(val, c.date_blur, 0, 40);
+        else if (key == L"date_white_mask") c.date_white_mask = ParseInt(val, c.date_white_mask, 0, 100);
             else if (key == L"clock_font") c.clock_font = val;
             else if (key == L"text_font") c.text_font = val;
         } else if (section == L"advanced") {
@@ -211,7 +192,7 @@ bool Config::Save(const std::wstring& path) const {
     auto b = [](bool v) { return v ? L"1" : L"0"; };
     std::wstring s;
     s += L"; Mac-LockScreen 配置文件 (UTF-8)\r\n";
-    s += L"; 可直接编辑，也可用 MacLockScreenConfig.exe 图形化修改。\r\n";
+    s += L"; 可直接编辑，也可用 MacLockScreenSetting.exe 图形化修改。\r\n";
     s += L"; 液态玻璃的细参数（时钟/输入框玻璃的折射、模糊、边缘光等）不在本文件里，见 data\\LiquidGlass.ini。\r\n\r\n";
     s += L"[general]\r\n";
     s += L"; 语言: auto | zh-CN | en-US\r\n";
@@ -278,87 +259,67 @@ bool Config::Save(const std::wstring& path) const {
     s += L"tune_enabled=" + std::wstring(b(tune_enabled)) + L"\r\n";
     s += L"sg_geo=" + std::wstring(b(sg_geo)) + L"\r\n";
 
-    // ---- 液态玻璃细参数（高级内部配置）：放在同目录 LiquidGlass.ini ----------------
+    // ---- 液态玻璃细参数（开发者设置/锁屏临时调参均可调的精简集合） ----------------
     std::wstring gs;
     gs += L"; Mac-LockScreen 液态玻璃高级参数 (UTF-8)\r\n";
-    gs += L"; 这是高级内部配置文件，普通用户不需要修改：设置界面只提供「边缘折射宽度」等少数常用项。\r\n";
-    gs += L"; 如需微调：设置 → 高级 → 打开「临时参数调试」，锁屏右上角会出现调参图标，改动实时生效并写回本文件。\r\n";
+    gs += L"; 本文件只保存液态玻璃的可调项；未列出的光学参数固定在程序内部。\r\n";
     gs += L"[appearance]\r\n";
     gs += L"; ---- 液态玻璃时钟 / 日期 ----\r\n";
-    gs += L"; 玻璃内壁纸的霜化模糊 sigma(px)\r\n";
-    gs += L"glass_blur=" + std::to_wstring(glass_blur) + L"\r\n";
-    gs += L"; 折射强度（边缘环/高度场梯度 → 像素位移倍率）\r\n";
+    gs += L"; 边缘折射宽度(px)：字形边缘一圈折射带，向内过渡为模糊\r\n";
+    gs += L"glass_edge=" + std::to_wstring(glass_edge) + L"\r\n";
+    gs += L"; 折射强度（边缘环 / 高度场梯度 → 像素位移倍率）\r\n";
     gs += L"glass_refract=" + std::to_wstring(glass_refract) + L"\r\n";
     gs += L"; 最大折射位移(px)\r\n";
     gs += L"glass_bend=" + std::to_wstring(glass_bend) + L"\r\n";
     gs += L"; 色散 ±%（红通道多折、蓝通道少折）\r\n";
     gs += L"glass_dispersion=" + std::to_wstring(glass_dispersion) + L"\r\n";
-    gs += L"; 高度场模糊 sigma(px)：旧的高度场模型的边缘圆润度\r\n";
-    gs += L"glass_height=" + std::to_wstring(glass_height) + L"\r\n";
-    gs += L"; 边缘折射宽度(px)：字形每条边一圈折射带，向内柔和过渡成普通模糊；0=关闭（旧的平滑高度场折射）\r\n";
-    gs += L"glass_edge=" + std::to_wstring(glass_edge) + L"\r\n";
-    gs += L"; 边缘光环模糊(0.1px)：越小光环越细越锐\r\n";
+    gs += L"; 背景模糊 sigma(px)\r\n";
+    gs += L"glass_blur=" + std::to_wstring(glass_blur) + L"\r\n";
+    gs += L"; 光环宽度(0.1px)：越小光环越细越锐\r\n";
     gs += L"glass_rim=" + std::to_wstring(glass_rim) + L"\r\n";
-    gs += L"; 奶白底色(%) 与暗壁纸额外加白(%)\r\n";
-    gs += L"glass_tint=" + std::to_wstring(glass_tint) + L"\r\n";
-    gs += L"glass_tint_dark=" + std::to_wstring(glass_tint_dark) + L"\r\n";
-    gs += L"; 折射壁纸提亮倍率(%) 与偏置(%)\r\n";
+    gs += L"; 折射壁纸背景提亮(%) 与提亮偏置(%)\r\n";
     gs += L"glass_lift=" + std::to_wstring(glass_lift) + L"\r\n";
-    gs += L"glass_dark=" + std::to_wstring(glass_dark) + L"\r\n";
     gs += L"glass_bias=" + std::to_wstring(glass_bias) + L"\r\n";
-    gs += L"; 边缘光：总强度 / 受光面基础 / 受光面镜面 / 背光面阴影 (%)（20/80/22 为原始比例）\r\n";
+    gs += L"; 深色玻璃压暗程度(%)\r\n";
+    gs += L"glass_dark=" + std::to_wstring(glass_dark) + L"\r\n";
+    gs += L"; 边缘光强度(%)\r\n";
     gs += L"glass_rim_light=" + std::to_wstring(glass_rim_light) + L"\r\n";
-    gs += L"glass_rim_base=" + std::to_wstring(glass_rim_base) + L"\r\n";
-    gs += L"glass_rim_spec=" + std::to_wstring(glass_rim_spec) + L"\r\n";
-    gs += L"glass_rim_dark=" + std::to_wstring(glass_rim_dark) + L"\r\n";
-    gs += L"; 斜向高光带(%) 与顶部受光渐变(%)\r\n";
-    gs += L"glass_glare=" + std::to_wstring(glass_glare) + L"\r\n";
-    gs += L"glass_top=" + std::to_wstring(glass_top) + L"\r\n";
-    gs += L"; 动态壁纸下液态玻璃重新烘焙的最短间隔(ms)：越小实时刷新越快，0=每帧都重新烘焙\r\n";
+    gs += L"; 动态壁纸下液态玻璃重新烘焙的最短间隔(ms)：0=每帧（时钟和密码框共用）\r\n";
     gs += L"glass_refresh_ms=" + std::to_wstring(glass_refresh_ms) + L"\r\n\r\n";
-    gs += L"; ---- 输入框液态玻璃材质（独立于时钟玻璃）----\r\n";
-    gs += L"fg_blur=" + std::to_wstring(fg_blur) + L"\r\n";
+    gs += L"; ---- 输入框（密码框）液态玻璃材质 ----\r\n";
+    gs += L"fg_edge=" + std::to_wstring(fg_edge) + L"\r\n";
     gs += L"fg_refract=" + std::to_wstring(fg_refract) + L"\r\n";
     gs += L"fg_bend=" + std::to_wstring(fg_bend) + L"\r\n";
     gs += L"fg_dispersion=" + std::to_wstring(fg_dispersion) + L"\r\n";
-    gs += L"fg_height=" + std::to_wstring(fg_height) + L"\r\n";
+    gs += L"fg_blur=" + std::to_wstring(fg_blur) + L"\r\n";
     gs += L"fg_rim=" + std::to_wstring(fg_rim) + L"\r\n";
-    gs += L"fg_tint=" + std::to_wstring(fg_tint) + L"\r\n";
-    gs += L"fg_tint_dark=" + std::to_wstring(fg_tint_dark) + L"\r\n";
     gs += L"fg_lift=" + std::to_wstring(fg_lift) + L"\r\n";
     gs += L"fg_bias=" + std::to_wstring(fg_bias) + L"\r\n";
     gs += L"fg_dark=" + std::to_wstring(fg_dark) + L"\r\n";
     gs += L"fg_rim_light=" + std::to_wstring(fg_rim_light) + L"\r\n";
-    gs += L"fg_rim_base=" + std::to_wstring(fg_rim_base) + L"\r\n";
-    gs += L"fg_rim_spec=" + std::to_wstring(fg_rim_spec) + L"\r\n";
-    gs += L"fg_rim_dark=" + std::to_wstring(fg_rim_dark) + L"\r\n";
-    gs += L"fg_glare=" + std::to_wstring(fg_glare) + L"\r\n";
-    gs += L"fg_top=" + std::to_wstring(fg_top) + L"\r\n";
-    gs += L"; 输入框边缘折射宽度(px)：与时钟 glass_edge 同一套模型；0=旧的高度场(bevel = fg_height*2.5)\r\n";
-    gs += L"fg_edge=" + std::to_wstring(fg_edge) + L"\r\n";
     gs += L"; ---- 设置窗口搜索框的浅色液态玻璃（独立材质，仅搜索框使用）----\r\n";
     gs += L"sg_blur=" + std::to_wstring(sg_blur) + L"\r\n";
     gs += L"sg_refract=" + std::to_wstring(sg_refract) + L"\r\n";
     gs += L"sg_bend=" + std::to_wstring(sg_bend) + L"\r\n";
     gs += L"sg_dispersion=" + std::to_wstring(sg_dispersion) + L"\r\n";
-    gs += L"sg_height=" + std::to_wstring(sg_height) + L"\r\n";
     gs += L"sg_edge=" + std::to_wstring(sg_edge) + L"\r\n";
-    gs += L"sg_tint=" + std::to_wstring(sg_tint) + L"\r\n";
-    gs += L"sg_tint_dark=" + std::to_wstring(sg_tint_dark) + L"\r\n";
     gs += L"sg_lift=" + std::to_wstring(sg_lift) + L"\r\n";
     gs += L"sg_bias=" + std::to_wstring(sg_bias) + L"\r\n";
     gs += L"sg_rim_light=" + std::to_wstring(sg_rim_light) + L"\r\n";
-    gs += L"sg_glare=" + std::to_wstring(sg_glare) + L"\r\n";
-    gs += L"sg_top=" + std::to_wstring(sg_top) + L"\r\n";
     gs += L"; ---- 深色输入框玻璃（自动优先暗色 / theme_field=1）：通透烟熏玻璃 + 背景色柔光边 ----\r\n";
-    gs += L"; fgd_dim: 压暗程度 %（实际亮度乘子 = 1 - fgd_dim/100；0=不压暗最通透）\r\n";
+    gs += L"; 深色压暗程度 %（实际亮度乘子 = 1 - fgd_dim/100；0=不压暗最通透）\r\n";
     gs += L"fgd_dim=" + std::to_wstring(fgd_dim) + L"\r\n";
-    gs += L"; fgd_rim: 边缘亮色强度 %\r\n";
+    gs += L"; 边缘亮色强度 %\r\n";
     gs += L"fgd_rim=" + std::to_wstring(fgd_rim) + L"\r\n";
-    gs += L"; fgd_rim_soft: 边缘亮色宽度 %（100 = 1.6px 细线，越大越柔）\r\n";
+    gs += L"; 边缘亮色宽度 %（100 = 1.6px 细线，越大越柔）\r\n";
     gs += L"fgd_rim_soft=" + std::to_wstring(fgd_rim_soft) + L"\r\n";
-    gs += L"; fgd_rim_sat: 边缘亮色饱和度 %（100 = 原背景色）\r\n";
+    gs += L"; 边缘亮色饱和度 %（100 = 原背景色）\r\n";
     gs += L"fgd_rim_sat=" + std::to_wstring(fgd_rim_sat) + L"\r\n";
+    gs += L"; ---- 日期文字（独立磨砂文字，不参与液态玻璃折射） ----\r\n";
+    gs += L"; 日期文字后方壁纸的高斯模糊 sigma(px)：0=不模糊\r\n";
+    gs += L"date_blur=" + std::to_wstring(date_blur) + L"\r\n";
+    gs += L"; 白色遮罩强度 %：在日期原色上额外叠加纯白（0=保持原样，100=纯白）\r\n";
+    gs += L"date_white_mask=" + std::to_wstring(date_white_mask) + L"\r\n";
 
     // write to temp then replace (keeps old file if something goes wrong)
     std::wstring tmp = path + L".tmp";

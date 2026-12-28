@@ -64,6 +64,7 @@ const Row kRows[] = {
     {L"Lift bias (%)", L"リフトバイアス (%)", L"Смещение подъёма (%)", L"Anhebungsversatz (%)", L"Biais d’élévation (%)"},
     {L"Milky tint (%)", L"ミルク色 (%)", L"Молочный оттенок (%)", L"Milchton (%)", L"Teinte laiteuse (%)"},
     {L"Shadow tint (%)", L"暗部の色 (%)", L"Оттенок тени (%)", L"Schattenton (%)", L"Teinte des ombres (%)"},
+    {L"White mask (%)", L"白いマスク (%)", L"Белая маска (%)", L"Weißer Schleier (%)", L"Voile blanc (%)"},
     {L"Rim light (%)", L"縁の光 (%)", L"Свет по краю (%)", L"Randlicht (%)", L"Lumière du bord (%)"},
     {L"Glare (%)", L"斜めのハイライト (%)", L"Блик (%)", L"Streiflicht (%)", L"Reflet (%)"},
     {L"Top light (%)", L"上部の光 (%)", L"Верхний свет (%)", L"Licht von oben (%)", L"Lumière du haut (%)"},

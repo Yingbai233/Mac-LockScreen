@@ -31,8 +31,8 @@
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Callback;
 
-static const wchar_t* kClass = L"MacLockScreenConfigWnd";
-static const wchar_t* kGlisseClass = L"MacLockScreenGlisseHost";
+static const wchar_t* kClass = L"MacLockScreenSettingWnd";
+static const wchar_t* kGlisseClass = L"MacLockScreenSettingGlisseHost";
 static const float kWinW = 940.f, kWinH = 760.f, kSideW = 232.f, kTitleH = 46.f, kWinRadius = 22.f;
 // The sidebar is a floating rounded glass island inset from the window edges.
 static const float kGlassInset = 8.f, kGlassTop = 8.f, kGlassBottomGap = 10.f, kGlassRadius = 16.f;
@@ -86,13 +86,19 @@ static bool g_bgOnly = false;              // clean backdrop pass: draw page con
 // data\PopupGlass.ini).  Kept out of Config on purpose so tuning a menu
 // never changes the lock-screen host ABI or rewrites its LiquidGlass.ini.
 struct PopupGlassParams {
-    int blur = 6, refract = 29, bend = 25, dispersion = 0, height = 0, edge = 5;
-    int tint = 0, tintDark = 8, lift = 154, bias = 0, rimLight = 32, rimDark = 0, rimWidth = 3;
+    int blur = 3, refract = 93, bend = 72, dispersion = 0, height = 0, edge = 20;
+    int tint = 0, tintDark = 8, lift = 149, bias = 0, rimLight = 32, rimDark = 0, rimWidth = 3;
     int glare = 4, top = 8, dim = 0;
+    // Pure white veil inside the menu. 0..100 is its opacity in percent.
+    int whiteMask = 72;
+    // height / tint / tintDark / glare / top are fixed internal constants now:
+    // they are not loaded, exposed as controls, or written back to PopupGlass.ini.
 };
 static PopupGlassParams g_pg;
 static bool g_pgLoaded = false, g_pgDirty = false;
-static int g_glassDebugTab = 0;            // page 6: 0 = sidebar search capsule, 1 = wallpaper popup menus
+// Pure white veil inside the search capsule (0..100%).  The value lives in the
+// settings-owned data\SearchGlassDev.ini sidecar, not in the lock-screen config ABI.
+static int g_searchWhiteMask = 66;
 static std::wstring GlassDataDir() { return PathJoin(GetExeDir(), L"data"); }
 static std::wstring PopupGlassPath() { return PathJoin(GlassDataDir(), L"PopupGlass.ini"); }
 
@@ -567,7 +573,7 @@ static bool RunElevatedServiceHelper(const wchar_t* verb, DWORD& exitCode) {
     CloseHandle(sei.hProcess);
     return finished;
 }
-static bool DrawPopupLiquidGlass(const D2D1_RECT_F& rc, float radius);
+static bool DrawPopupLiquidGlass(const D2D1_RECT_F& rc, float radius, int previewBg = 0);
 static void LoadPopupGlass() {
     if (g_pgLoaded) return;
     g_pgLoaded = true;
@@ -578,70 +584,74 @@ static void LoadPopupGlass() {
         if (GetFileAttributesW(legacy.c_str()) != INVALID_FILE_ATTRIBUTES) path = legacy;
     }
     PopupGlassParams d;
+    const bool hasProfile = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
     g_pg.blur = GetPrivateProfileIntW(L"popup", L"blur", d.blur, path.c_str());
     g_pg.refract = GetPrivateProfileIntW(L"popup", L"refract", d.refract, path.c_str());
     g_pg.bend = GetPrivateProfileIntW(L"popup", L"bend", d.bend, path.c_str());
     g_pg.dispersion = GetPrivateProfileIntW(L"popup", L"dispersion", d.dispersion, path.c_str());
-    g_pg.height = GetPrivateProfileIntW(L"popup", L"height", d.height, path.c_str());
     g_pg.edge = GetPrivateProfileIntW(L"popup", L"edge", d.edge, path.c_str());
-    g_pg.tint = GetPrivateProfileIntW(L"popup", L"tint", d.tint, path.c_str());
-    g_pg.tintDark = GetPrivateProfileIntW(L"popup", L"tint_dark", d.tintDark, path.c_str());
     g_pg.lift = GetPrivateProfileIntW(L"popup", L"lift", d.lift, path.c_str());
+    int storedMask = GetPrivateProfileIntW(L"popup", L"white_mask", -1, path.c_str());
+    if (storedMask >= 0) {
+        g_pg.whiteMask = storedMask;
+    } else if (hasProfile) {
+        // Migrate the old brightness gain (+34% for lift=134) to the same amount of white veil.
+        g_pg.whiteMask = (g_pg.lift > 100) ? (g_pg.lift - 100) : 0;
+    } else {
+        g_pg.whiteMask = d.whiteMask;
+    }
     g_pg.bias = GetPrivateProfileIntW(L"popup", L"bias", d.bias, path.c_str());
     g_pg.rimLight = GetPrivateProfileIntW(L"popup", L"rim_light", d.rimLight, path.c_str());
     g_pg.rimDark = GetPrivateProfileIntW(L"popup", L"rim_dark", d.rimDark, path.c_str());
     g_pg.rimWidth = GetPrivateProfileIntW(L"popup", L"rim_width", d.rimWidth, path.c_str());
-    g_pg.glare = GetPrivateProfileIntW(L"popup", L"glare", d.glare, path.c_str());
-    g_pg.top = GetPrivateProfileIntW(L"popup", L"top", d.top, path.c_str());
     g_pg.dim = GetPrivateProfileIntW(L"popup", L"dim", d.dim, path.c_str());
     g_pg.blur = std::max(0, std::min(40, g_pg.blur));
-    g_pg.refract = std::max(0, std::min(100, g_pg.refract));
+    g_pg.refract = std::max(0, std::min(150, g_pg.refract));
     g_pg.bend = std::max(0, std::min(80, g_pg.bend));
     g_pg.dispersion = std::max(0, std::min(100, g_pg.dispersion));
-    g_pg.height = std::max(0, std::min(24, g_pg.height));
     g_pg.edge = std::max(0, std::min(60, g_pg.edge));
-    g_pg.tint = std::max(0, std::min(60, g_pg.tint));
-    g_pg.tintDark = std::max(0, std::min(60, g_pg.tintDark));
     g_pg.lift = std::max(0, std::min(400, g_pg.lift));
+    g_pg.whiteMask = std::max(0, std::min(100, g_pg.whiteMask));
     g_pg.bias = std::max(0, std::min(30, g_pg.bias));
     g_pg.rimLight = std::max(0, std::min(300, g_pg.rimLight));
     g_pg.rimDark = std::max(0, std::min(100, g_pg.rimDark));
     g_pg.rimWidth = std::max(0, std::min(120, g_pg.rimWidth));
-    g_pg.glare = std::max(0, std::min(50, g_pg.glare));
-    g_pg.top = std::max(0, std::min(50, g_pg.top));
     g_pg.dim = std::max(0, std::min(60, g_pg.dim));
 }
 static void SavePopupGlass() {
     const std::wstring path = PopupGlassPath();
     CreateDirRecursive(GlassDataDir());
+    // Rewrite from scratch so removed legacy keys do not linger in the profile.
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(path.c_str());
     auto put = [&](const wchar_t* key, int value) {
         WritePrivateProfileStringW(L"popup", key, std::to_wstring(value).c_str(), path.c_str());
     };
     put(L"blur", g_pg.blur); put(L"refract", g_pg.refract); put(L"bend", g_pg.bend);
-    put(L"dispersion", g_pg.dispersion); put(L"height", g_pg.height); put(L"edge", g_pg.edge);
-    put(L"tint", g_pg.tint); put(L"tint_dark", g_pg.tintDark); put(L"lift", g_pg.lift);
-    put(L"bias", g_pg.bias); put(L"rim_light", g_pg.rimLight); put(L"rim_dark", g_pg.rimDark);
-    put(L"rim_width", g_pg.rimWidth);
-    put(L"glare", g_pg.glare); put(L"top", g_pg.top); put(L"dim", g_pg.dim);
+    put(L"dispersion", g_pg.dispersion); put(L"edge", g_pg.edge); put(L"lift", g_pg.lift);
+    put(L"white_mask", g_pg.whiteMask);
+    put(L"bias", g_pg.bias); put(L"rim_light", g_pg.rimLight); put(L"rim_width", g_pg.rimWidth);
+    put(L"dim", g_pg.dim); put(L"rim_dark", g_pg.rimDark);
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN);
+}
+
+static std::wstring SearchDevGlassPath() { return PathJoin(GlassDataDir(), L"SearchGlassDev.ini"); }
+static void LoadSearchDevGlass() {
+    const std::wstring path = SearchDevGlassPath();
+    int mask = GetPrivateProfileIntW(L"search", L"white_mask", -1, path.c_str());
+    if (mask < 0) mask = g_searchWhiteMask;
+    g_searchWhiteMask = std::max(0, std::min(100, mask));
+}
+static void SaveSearchDevGlass() {
+    const std::wstring path = SearchDevGlassPath();
+    CreateDirRecursive(GlassDataDir());
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    const std::wstring value = std::to_wstring(std::max(0, std::min(100, g_searchWhiteMask)));
+    WritePrivateProfileStringW(L"search", L"white_mask", value.c_str(), path.c_str());
     SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN);
 }
 
 // ---- debug-mode gate (settings-only; never touches the lock-screen config/ABI)
-static bool g_debugEntry = false;          // "Debug mode" row visible at the bottom of About
-static bool g_debugMode = false;           // enabled: Advanced (and its tuning page) become visible
-static int g_versionClicks = 0;
-static ULONGLONG g_versionClickTick = 0;
-static std::wstring DebugUiPath() { return PathJoin(GetExeDir(), L"DebugUi.ini"); }
-static void LoadDebugUi() {
-    const std::wstring path = DebugUiPath();
-    g_debugEntry = GetPrivateProfileIntW(L"ui", L"entry_visible", 0, path.c_str()) != 0;
-    g_debugMode = g_debugEntry && GetPrivateProfileIntW(L"ui", L"debug_mode", 0, path.c_str()) != 0;
-}
-static void SaveDebugUi() {
-    const std::wstring path = DebugUiPath();
-    WritePrivateProfileStringW(L"ui", L"entry_visible", g_debugEntry ? L"1" : L"0", path.c_str());
-    WritePrivateProfileStringW(L"ui", L"debug_mode", g_debugMode ? L"1" : L"0", path.c_str());
-}
 
 static const wchar_t* kBgModes[4] = {L"system", L"image", L"we", L"color"};
 
@@ -688,7 +698,7 @@ static int g_weVisibleRows = 0;
 static float g_weTrackTop = 0, g_weTrackBottom = 0;
 
 enum HitKind { H_TRAFFIC, H_SIDEBAR, H_TOGGLE, H_CHOICE, H_SLIDER, H_TEXT, H_BUTTON, H_FONTSLOT, H_FONTITEM, H_FONTSCROLL, H_FONTSEARCH, H_SIDESEARCH, H_SEARCHITEM, H_SEARCHSCROLL,
-               H_WEITEM, H_WESCROLL, H_WEFOLLOW, H_DROPDOWN, H_POPUPITEM, H_FOLDERPICK, H_VERSION };
+               H_WEITEM, H_WESCROLL, H_WEFOLLOW, H_DROPDOWN, H_POPUPITEM, H_FOLDERPICK };
 
 struct Hit {
     int kind = 0;
@@ -922,10 +932,9 @@ static void SaveConfig() {
     disk.clock_font = g_cfg.clock_font;
     disk.text_font = g_cfg.text_font;
     disk.log = g_cfg.log;
-    disk.tune_enabled = g_cfg.tune_enabled;
-    disk.sg_geo = g_cfg.sg_geo;
     g_cfg = disk;
     bool ok = g_cfg.Save(GetConfigPath());
+    if (ok) SaveSearchDevGlass();
     g_status = ok ? L(L"已保存", L"Saved") : L(L"保存失败，请检查写入权限", L"Could not save - check write permission");
     g_statusGood = ok;
     g_statusTick = GetTickCount64();
@@ -1230,49 +1239,6 @@ static std::vector<Row> BuildRows(int page) {
             Row r; r.type = 5; r.uid = 52; r.label = L(L"文字字体", L"Text font"); r.ps = &g_cfg.text_font; v.push_back(r);
         }
         button(54, 6, L"恢复默认字体", L"Use default fonts");
-    } else if (page == 4) {
-        toggle(46, L"临时参数调试", L"Temporary parameter tuning", &g_cfg.tune_enabled);
-        toggle(47, L"搜索框几何调试底图", L"Search glass geometric test pattern", &g_cfg.sg_geo);
-    } else if (page == 6 && g_debugMode && g_cfg.tune_enabled) {
-        {
-            Row r; r.type = 1; r.uid = 93; r.label = L(L"调试对象", L"Material");
-            r.pi = &g_glassDebugTab; r.opts = { L(L"搜索框", L"Search field"), L(L"菜单", L"Menu") };
-            v.push_back(r);
-        }
-        if (g_glassDebugTab == 0) {
-            // 搜索框浅色液态玻璃：独立 sg_* 材质，只影响侧栏搜索框。
-            slider(80, L"边缘折射宽度 (px)", L"Edge ring width (px)", nullptr, 0, 60);
-            slider(81, L"折射强度", L"Refraction", nullptr, 0, 100);
-            slider(82, L"最大折射偏移 (px)", L"Max bend (px)", nullptr, 0, 80);
-            slider(83, L"色散 (±%)", L"Dispersion (±%)", nullptr, 0, 100);
-            slider(84, L"背景模糊 sigma (px)", L"Backdrop blur sigma (px)", nullptr, 0, 40);
-            slider(85, L"高度场模糊 (px)", L"Height-field blur (px)", nullptr, 0, 24);
-            slider(86, L"背景提亮 (%)", L"Backdrop brightness (%)", nullptr, 0, 400);
-            slider(87, L"提亮偏置 (%)", L"Lift bias (%)", nullptr, 0, 30);
-            slider(88, L"奶白底色 (%)", L"Milky tint (%)", nullptr, 0, 60);
-            slider(89, L"暗部加白 (%)", L"Shadow tint (%)", nullptr, 0, 60);
-            slider(90, L"边缘光强度 (%)", L"Rim light (%)", nullptr, 0, 300);
-            slider(91, L"斜向高光 (%)", L"Glare (%)", nullptr, 0, 50);
-            slider(92, L"顶部受光 (%)", L"Top light (%)", nullptr, 0, 50);
-        } else {
-            // 壁纸页所有弹出菜单共用的独立 pg 材质，保存在 PopupGlass.ini。
-            slider(110, L"边缘折射宽度 (px)", L"Edge ring width (px)", nullptr, 0, 60);
-            slider(111, L"折射强度", L"Refraction", nullptr, 0, 100);
-            slider(112, L"最大折射偏移 (px)", L"Max bend (px)", nullptr, 0, 80);
-            slider(113, L"色散 (±%)", L"Dispersion (±%)", nullptr, 0, 100);
-            slider(114, L"背景模糊 sigma (px)", L"Backdrop blur sigma (px)", nullptr, 0, 40);
-            slider(115, L"高度场模糊 (px)", L"Height-field blur (px)", nullptr, 0, 24);
-            slider(116, L"背景提亮 (%)", L"Backdrop brightness (%)", nullptr, 0, 400);
-            slider(117, L"提亮偏置 (%)", L"Lift bias (%)", nullptr, 0, 30);
-            slider(118, L"奶白底色 (%)", L"Milky tint (%)", nullptr, 0, 60);
-            slider(119, L"暗部加白 (%)", L"Shadow tint (%)", nullptr, 0, 60);
-            slider(120, L"边缘光强度 (%)", L"Rim light (%)", nullptr, 0, 300);
-            slider(125, L"高光亮边宽度 (0.1 px)", L"Rim highlight width (0.1 px)", nullptr, 0, 120);
-            slider(121, L"背光侧边缘暗部 (%)", L"Shaded rim (%)", nullptr, 0, 100);
-            slider(122, L"斜向高光 (%)", L"Glare (%)", nullptr, 0, 50);
-            slider(123, L"顶部受光 (%)", L"Top light (%)", nullptr, 0, 50);
-            slider(124, L"烟灰压暗 (%)", L"Smoke dim (%)", nullptr, 0, 60);
-        }
     } else if (page == 5) {
         {
             Row r; r.type = 7; r.uid = 47; r.label = L(L"Version", L"Version"); r.hint = L"v1.0"; v.push_back(r);
@@ -1309,22 +1275,15 @@ static std::vector<Row> BuildRows(int page) {
         }
         button(44, 1, L"恢复全部默认设置", L"Restore all defaults");
         button(45, 2, L"打开安装目录", L"Open install folder");
-        if (g_debugEntry) {
-            Row r; r.type = 0; r.uid = 48; r.label = L(L"调试模式", L"Debug mode"); r.pb = &g_debugMode;
-            v.push_back(r);
-        }
     }
     return v;
 }
 
 // ---- settings search index -------------------------------------------------------------
-// Every row from every settings page is searchable (in Chinese and English), including the
-// individual liquid-glass tuning sliders on both tabs of page 6.  A result remembers the
-// page, row uid and (for the tuning page) which material tab must be active.
+// Every user-facing row is searchable in Chinese and English. A result remembers the page and row uid.
 struct SearchResult {
     int page = 0;
     int uid = 0;       // 0 = the page itself, otherwise the target row
-    int tab = -1;      // page 6 material tab, -1 = not applicable
     int score = 1;     // 0 = matched the item name, 1 = matched its page/category
     std::wstring label;
     std::wstring category;
@@ -1350,22 +1309,19 @@ static std::vector<SearchResult> BuildSearchResults() {
                    const std::wstring& nameHay, const std::wstring& zhCat, const std::wstring& enCat) {
         if (!allIn(hay)) return;
         SearchResult r;
-        r.page = page; r.uid = uid; r.tab = -1;
+        r.page = page; r.uid = uid;
         r.label = label;
         r.category = I18nText(g_langId, zhCat.c_str(), enCat.c_str());
         r.score = allIn(nameHay) ? 0 : 1;
         out.push_back(std::move(r));
     };
     const int savedLang = g_langId;
-    // Only user-facing pages are searchable. Advanced (4) and the liquid-glass tuning page (6)
-    // are intentionally excluded, including their page names and individual controls.
     const int pages[] = {1, 0, 3, 5};
-    const wchar_t* namesZh[] = {L"锁屏壁纸", L"锁屏样式", L"字体", L"高级", L"液态玻璃细分调试", L"关于"};
-    const wchar_t* namesEn[] = {L"Lock Screen Wallpaper", L"Lock Screen Style", L"Fonts", L"Advanced", L"Liquid Glass Tuning", L"About"};
-    const int nameIdx[] = {0, 1, 2, 5}; // index into namesZh/namesEn for pages {1,0,3,5}
+    const wchar_t* namesZh[] = {L"锁屏壁纸", L"锁屏样式", L"字体", L"关于"};
+    const wchar_t* namesEn[] = {L"Lock Screen Wallpaper", L"Lock Screen Style", L"Fonts", L"About"};
     for (int pi = 0; pi < 4; ++pi) {
         const int pg = pages[pi];
-        const std::wstring zhName = namesZh[nameIdx[pi]], enName = namesEn[nameIdx[pi]];
+        const std::wstring zhName = namesZh[pi], enName = namesEn[pi];
         std::wstring nameHay;
         for (int lang = 0; lang < LANG_COUNT; ++lang) {
             nameHay += I18nText(lang, zhName.c_str(), enName.c_str()) + L" ";
@@ -1397,7 +1353,7 @@ static std::vector<SearchResult> BuildSearchResults() {
             }
             g_langId = savedLang;
             for (size_t i = 0; i < current.size(); ++i) {
-                if (current[i].type == 7 || current[i].uid == 48) continue; // read-only version / hidden debug switch
+                if (current[i].type == 7) continue; // read-only version
                 add(pg, current[i].uid, current[i].label, hay[i], hay[i], zhName, enName);
             }
         }
@@ -1407,57 +1363,11 @@ static std::vector<SearchResult> BuildSearchResults() {
     return out;
 }
 
-static int* SearchGlassIntField(int uid) {
-    switch (uid) {
-    case 80: return &g_cfg.sg_edge;
-    case 81: return &g_cfg.sg_refract;
-    case 82: return &g_cfg.sg_bend;
-    case 83: return &g_cfg.sg_dispersion;
-    case 84: return &g_cfg.sg_blur;
-    case 85: return &g_cfg.sg_height;
-    case 86: return &g_cfg.sg_lift;
-    case 87: return &g_cfg.sg_bias;
-    case 88: return &g_cfg.sg_tint;
-    case 89: return &g_cfg.sg_tint_dark;
-    case 90: return &g_cfg.sg_rim_light;
-    case 91: return &g_cfg.sg_glare;
-    case 92: return &g_cfg.sg_top;
-    default: return nullptr;
-    }
-}
-
-static int* PopupGlassIntField(int uid) {
-    switch (uid) {
-    case 110: return &g_pg.edge;
-    case 111: return &g_pg.refract;
-    case 112: return &g_pg.bend;
-    case 113: return &g_pg.dispersion;
-    case 114: return &g_pg.blur;
-    case 115: return &g_pg.height;
-    case 116: return &g_pg.lift;
-    case 117: return &g_pg.bias;
-    case 118: return &g_pg.tint;
-    case 119: return &g_pg.tintDark;
-    case 120: return &g_pg.rimLight;
-    case 121: return &g_pg.rimDark;
-    case 122: return &g_pg.glare;
-    case 123: return &g_pg.top;
-    case 124: return &g_pg.dim;
-    case 125: return &g_pg.rimWidth;
-    default: return nullptr;
-    }
-}
-
 // Sliders for blur/dim live in int fields; handled specially by uid in the paint + drag code.
 static double* SliderPtr(const Row& r) {
     if (r.uid == 24) { static double tmp; tmp = g_cfg.blur; return &tmp; }
     if (r.uid == 25) { static double tmp; tmp = g_cfg.dim; return &tmp; }
     if (r.uid == 27) { static double tmp; tmp = g_cfg.wp_fps; return &tmp; }
-    if (r.uid == 30) { static double tmp; tmp = g_cfg.glass_refresh_ms; return &tmp; }
-    if (r.uid == 65) { static double tmp; tmp = g_cfg.glass_edge; return &tmp; }
-    if (r.uid == 66) { static double tmp; tmp = g_cfg.fg_edge; return &tmp; }
-    if (int* p = SearchGlassIntField(r.uid)) { static double tmp; tmp = *p; return &tmp; }
-    if (int* p = PopupGlassIntField(r.uid)) { static double tmp; tmp = *p; return &tmp; }
     return r.pd;
 }
 
@@ -1492,27 +1402,6 @@ static void SetSliderFromHit(const Hit& h, float x) {
         if (iv < 5) iv = 5;
         if (iv > 120) iv = 120;
         g_cfg.wp_fps = iv;
-    } else if (h.uid == 30) {
-        int iv = (int)lround(val);
-        if (iv < 0) iv = 0;
-        if (iv > 500) iv = 500;
-        g_cfg.glass_refresh_ms = iv;
-    } else if (h.uid == 65) {
-        int iv = (int)lround(val);
-        if (iv < 0) iv = 0;
-        if (iv > 60) iv = 60;
-        g_cfg.glass_edge = iv;
-    } else if (h.uid == 66) {
-        int iv = (int)lround(val);
-        if (iv < 0) iv = 0;
-        if (iv > 60) iv = 60;
-        g_cfg.fg_edge = iv;
-    } else if (int* ip = SearchGlassIntField(h.uid)) {
-        // Same path as every other slider: update the value, then normal dirty + invalidate.
-        *ip = (int)lround(val);
-    } else if (int* ip = PopupGlassIntField(h.uid)) {
-        *ip = (int)lround(val);
-        g_pgDirty = true;
     } else if (h.ptr) {
         *(double*)h.ptr = val;
     }
@@ -1525,6 +1414,7 @@ static void DoAction(int action) {
     switch (action) {
     case 1: {
         g_cfg = Config();
+        g_searchWhiteMask = 66;
         g_pg = PopupGlassParams();
         g_pgDirty = true;
         g_langIdx = 0;
@@ -1671,7 +1561,11 @@ static void DoPreview() {
 // native sidebar, traffic lights, config merge/save and all file/folder actions.
 
 static bool IsGlissePage(int page) {
-    return page == 0 || page == 4 || page == 5 || page == 6;
+    return page == 0 || page == 5;
+}
+
+static bool IsUserPage(int page) {
+    return page == 0 || page == 1 || page == 3 || page == 5;
 }
 
 static void SyncGlisseUi();
@@ -1762,7 +1656,6 @@ static void HandleGlisseMessage(const std::wstring& msg) {
         for (const Row& r : BuildRows(g_page)) {
             if (r.type == 0 && r.uid == uid && r.pb) {
                 *r.pb = value;
-                if (uid == 46 && !value && g_page == 6) g_page = 4;
                 SetDirty();
                 break;
             }
@@ -1776,8 +1669,7 @@ static void HandleGlisseMessage(const std::wstring& msg) {
         const double value = _wtof(p[2].c_str());
         for (const Row& r : BuildRows(g_page)) {
             if (r.type == 2 && r.uid == uid) {
-                if (int* ip = SearchGlassIntField(uid)) *ip = (int)lround(value);
-                else if (r.pd) *r.pd = value;
+                if (r.pd) *r.pd = value;
                 SetDirty();
                 break;
             }
@@ -1951,11 +1843,10 @@ static void InitGlisseWebView(HINSTANCE hInst) {
 
 // Rasterises the liquid-glass search capsule from the light-mode [fg_*] material in
 // LiquidGlass.ini (same SDF edge-ring optics as the lock-screen password field).
-static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr);
+static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg = -1);
 // Fixed-preset liquid glass for settings controls (buttons, sliders, switches).
 // kind: 0 frosted face, 1 pressed clear lens, 2 accent rail, 3 neutral rail.
 static bool DrawLiquidControl(const D2D1_RECT_F& rc, int kind, bool hot, bool pressed);
-static bool DrawDebugGeoPattern();
 
 static D2D1_RECT_F SearchFieldRect(const D2D1_RECT_F& gp) {
     const float srTop = gp.top + 44.f, srH = 30.f;
@@ -1965,6 +1856,8 @@ static D2D1_RECT_F SearchFieldRect(const D2D1_RECT_F& gp) {
 // Draws only the search capsule (glass + magnifier + query/placeholder).  addHits=false is
 // used by the hot-update path, which repaints this component in place without touching hits.
 static void PaintSearchField(bool addHits) {
+    // The clean backdrop must contain the real sidebar underneath, never the lens itself.
+    if (g_bgOnly) return;
     const D2D1_RECT_F gp = SidebarGlassRect();
     const D2D1_RECT_F sr = SearchFieldRect(gp);
     const float srH = sr.bottom - sr.top;
@@ -2077,14 +1970,6 @@ static void PaintTrafficAndSidebar() {
         FillRect(gp.left, gp.top, gp.right, gp.top + 96.f, Col(1.0f, 1.0f, 1.0f, 0.11f));
         g_rt->PopLayer();
     }
-    // TEMP: large geometric test picture on the floating card, layered beneath the search capsule.
-    if (g_cfg.sg_geo) {
-        ComPtr<ID2D1Layer> geoClip;
-        if (PushRoundedClip(gp, kGlassRadius, geoClip)) {
-            DrawDebugGeoPattern();
-            g_rt->PopLayer();
-        }
-    }
     StrokeRect(gp.left + 0.5f, gp.top + 0.5f, gp.right - 0.5f, gp.bottom - 0.5f, Col(1.0f, 1.0f, 1.0f, 0.72f), kGlassRadius - 0.5f, 1.2f);
     StrokeRect(gp.left, gp.top, gp.right, gp.bottom, Col(0.0f, 0.0f, 0.0f, 0.10f), kGlassRadius, 1.0f);
 
@@ -2161,13 +2046,11 @@ static void PaintTrafficAndSidebar() {
 
     // ---- navigation rows.  Searching no longer filters the sidebar in place: matches are
     // listed in the floating menu below the capsule, leaving the navigation intact.
-    const wchar_t* namesZh[6] = {L"锁屏壁纸", L"锁屏样式", L"字体", L"高级", L"液态玻璃细分调试", L"关于"};
-    const wchar_t* namesEn[6] = {L"Lock Screen Wallpaper", L"Lock Screen Style", L"Fonts", L"Advanced", L"Liquid Glass Tuning", L"About"};
-    const int sidebarOrder[6] = {1, 0, 3, 4, 6, 5};
+    const wchar_t* namesZh[4] = {L"锁屏壁纸", L"锁屏样式", L"字体", L"关于"};
+    const wchar_t* namesEn[4] = {L"Lock Screen Wallpaper", L"Lock Screen Style", L"Fonts", L"About"};
+    const int sidebarOrder[4] = {1, 0, 3, 5};
     float y = gp.top + 88.f;
-    for (int i = 0; i < 6; ++i) {
-        if (sidebarOrder[i] == 4 && !g_debugMode) continue;
-        if (sidebarOrder[i] == 6 && (!g_debugMode || !g_cfg.tune_enabled)) continue;
+    for (int i = 0; i < 4; ++i) {
         int pg = sidebarOrder[i];
         // 40 px hit row; the rounded highlight inside it is 35 px tall.
         D2D1_RECT_F r = D2D1::RectF(gp.left + 10.f, y, gp.right - 10.f, y + 40.f);
@@ -2349,7 +2232,7 @@ static void PaintWeGrid(float cx, float cw, float y0) {
     g_weViewCount = total;
     g_weVisibleRows = rowsVisible * cols;
     if (total == 0) {
-        std::wstring msg = UiWeDir().empty() ? L(L"没有找到 Wallpaper Engine，请在高级中填写安装目录", L"Wallpaper Engine not found — fill in the folder in Advanced")
+        std::wstring msg = UiWeDir().empty() ? L(L"没有找到 Wallpaper Engine，请在关于中填写安装目录", L"Wallpaper Engine not found — fill in the folder in About")
             : (g_weItems.empty() ? L(L"没有找到壁纸项目", L"No wallpapers found") : L(L"没有匹配的壁纸", L"No matching wallpapers"));
         Text(g_tLabel.Get(), msg, cx + 6, gridTop + 6, cx + cw, gridTop + 36, Col(0.55f, 0.55f, 0.58f));
         return;
@@ -2525,15 +2408,13 @@ static bool ControlHovered(int uid) {
 static void PaintContent() {
     const float cw = g_layoutW - kSideW - 60.f;
     float cx = kSideW + 30.f;
-    const wchar_t* titlesZh[7] = {L"锁屏样式", L"锁屏壁纸", L"", L"字体", L"高级", L"关于",
-                                  g_glassDebugTab == 0 ? L"液态玻璃细分调试 · 搜索框（浅色）" : L"液态玻璃细分调试 · 菜单"};
-    const wchar_t* titlesEn[7] = {L"Lock Screen Style", L"Lock Screen Wallpaper", L"", L"Fonts", L"Advanced", L"About",
-                                  g_glassDebugTab == 0 ? L"Liquid Glass Tuning · Search field (light)" : L"Liquid Glass Tuning · Menu"};
+    const wchar_t* titlesZh[6] = {L"锁屏样式", L"锁屏壁纸", L"", L"字体", L"", L"关于"};
+    const wchar_t* titlesEn[6] = {L"Lock Screen Style", L"Lock Screen Wallpaper", L"", L"Fonts", L"", L"About"};
     Text(g_tTitle.Get(), L(titlesZh[g_page], titlesEn[g_page]), cx, 26, g_layoutW - 30, 72, Col(0.11f, 0.11f, 0.12f));
 
     std::vector<Row> rows = BuildRows(g_page);
     g_langPopupRect = D2D1::RectF(0, 0, 0, 0);
-    float rowH = (g_page == 1) ? 44.f : (g_page == 6 ? 36.f : 50.f);
+    float rowH = (g_page == 1) ? 44.f : 50.f;
     if (g_page == 0 && rows.size() > 11) rowH = 586.f / (float)rows.size();   // keep the card above the bottom bar
     const float top = 88.f;
     const float previewH = 150.f;
@@ -2556,7 +2437,6 @@ static void PaintContent() {
 
         if (row.type == 7) { // static info value shown on the right
             Text(g_tValue.Get(), row.hint, cx + cw - 300.f, y0, cx + cw - 18.f, y0 + rowH, Col(0.42f, 0.42f, 0.45f));
-            if (row.uid == 47) AddHit(H_VERSION, row.uid, 0, D2D1::RectF(cx, y0, cx + cw, y0 + rowH));
         } else if (row.type == 8) { // folder picker: same white rounded button as the other action buttons
             float w = 180.f, h = 30.f, x1 = cx + cw - 14.f, x0 = x1 - w;
             D2D1_RECT_F r = D2D1::RectF(x0, cy - h / 2, x1, cy + h / 2);
@@ -2830,7 +2710,7 @@ static bool SaveWicBitmapToPng(IWICImagingFactory* fac, IWICBitmap* bmp, const s
 static void Paint();
 
 // Development helper: render one settings page offscreen to a PNG (no window is shown):
-//   MacLockScreenConfig.exe --shot out.png [--page N]
+//   MacLockScreenSetting.exe --shot out.png [--page N]
 static bool OffscreenShot(const std::wstring& shotPath) {
     ComPtr<IWICImagingFactory> wf;
     CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wf));
@@ -2904,8 +2784,17 @@ static void BoxBlurV(const float* src, float* dst, int w, int h, int r) {
 // (cool-white light from above, softly shaded toward the bottom) is lensed through the pill's
 // rounded SDF, so the edge ring bends the gradient while the middle stays softly frosted.
 // Rendered into a small ARGB surface and cached by geometry + material values.
-static ComPtr<IWICBitmap> g_searchGlassBmp;
-static std::wstring g_searchGlassKey;
+// Mix blurred light in linear space, then encode back to sRGB for display.
+static inline float GlassSrgbToLinear(float v) {
+    v = (std::max)(0.0f, (std::min)(v, 1.0f));
+    return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+static inline float GlassLinearToSrgb(float v) {
+    v = (std::max)(0.0f, (std::min)(v, 1.0f));
+    return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+}
+static ComPtr<IWICBitmap> g_searchGlassBmp[4];
+static std::wstring g_searchGlassKey[4];
 
 // TEMP debug picture on the floating sidebar card (temporary tuning only).  One generator
 // feeds both the bitmap drawn on the card and the capsule's lens input, so the glass bends
@@ -2937,116 +2826,134 @@ static void DebugGeoPixel(int px, int py, float& r, float& g, float& b) {
     }
 }
 
-static ComPtr<IWICBitmap> g_geoBmp;
-static int g_geoX0 = 0, g_geoY0 = 0, g_geoW = 0, g_geoH = 0;
-static float g_geoScale = 0.0f;
+static std::vector<BYTE> g_bgPixels;
+static UINT g_bgStride = 0;
+static int g_bgW = 0, g_bgH = 0;
 
-static bool DrawDebugGeoPattern() {
-    if (!g_wic || !g_rt) return false;
-    const D2D1_RECT_F gp = SidebarGlassRect();
-    const int x0 = (int)floorf(gp.left * g_scale), y0 = (int)floorf(gp.top * g_scale);
-    const int x1 = (int)ceilf(gp.right * g_scale), y1 = (int)ceilf(gp.bottom * g_scale);
-    const int w = x1 - x0, h = y1 - y0;
-    if (w <= 0 || h <= 0) return false;
-    if (!g_geoBmp || g_geoScale != g_scale || g_geoX0 != x0 || g_geoY0 != y0 || g_geoW != w || g_geoH != h) {
-        std::vector<BYTE> out((size_t)w * h * 4);
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                float r, g, b;
-                DebugGeoPixel(x0 + x, y0 + y, r, g, b);
-                BYTE* q = &out[((size_t)y * w + x) * 4];
-                q[0] = (BYTE)std::lround(std::max(0.0f, std::min(1.0f, b)) * 255.0f);
-                q[1] = (BYTE)std::lround(std::max(0.0f, std::min(1.0f, g)) * 255.0f);
-                q[2] = (BYTE)std::lround(std::max(0.0f, std::min(1.0f, r)) * 255.0f);
-                q[3] = 255;
-            }
-        }
-        ComPtr<IWICBitmap> nb;
-        if (FAILED(g_wic->CreateBitmapFromMemory((UINT)w, (UINT)h, GUID_WICPixelFormat32bppPBGRA, (UINT)(w * 4), (UINT)out.size(), out.data(), &nb))) return false;
-        g_geoBmp = nb; g_geoX0 = x0; g_geoY0 = y0; g_geoW = w; g_geoH = h; g_geoScale = g_scale;
-    }
-    ComPtr<ID2D1Bitmap> d2b;
-    if (FAILED(g_rt->CreateBitmapFromWicBitmap(g_geoBmp.Get(), nullptr, &d2b))) return false;
-    const D2D1_RECT_F dst = D2D1::RectF(x0 / g_scale, y0 / g_scale, (x0 + w) / g_scale, (y0 + h) / g_scale);
-    g_rt->DrawBitmap(d2b.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-    return true;
-}
-
-static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr) {
+static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg) {
     const float lw = sr.right - sr.left, lh = sr.bottom - sr.top;
     if (lw < 8.0f || lh < 8.0f || !g_wic || !g_rt) return false;
+    if (previewBg < -1 || previewBg > 2) return false;
+    const int slot = previewBg + 1;
     const float sc = g_scale;
     const int pw = (std::max)(8, (int)lroundf(lw * sc));
     const int ph = (std::max)(8, (int)lroundf(lh * sc));
     if (pw > 1600 || ph > 256) return false;
 
-    // Material: independent light-mode sg_* values (never the lock-screen input material).
+    // Developer tuning for the search capsule.  The outer ring uses the SAME water-drop
+    // optics as the popup menu: a compact, strong bend around the perimeter and a flat,
+    // colourless Gaussian-blurred interior.  The only interior fill is the pure white veil.
     const int fBlur = g_cfg.sg_blur, fRefract = g_cfg.sg_refract, fBend = g_cfg.sg_bend;
     const int fDisp = g_cfg.sg_dispersion, fEdge = g_cfg.sg_edge, fHeight = g_cfg.sg_height;
-    const int fLift = g_cfg.sg_lift, fBias = g_cfg.sg_bias, fTint = g_cfg.sg_tint;
-    const int fTintDark = g_cfg.sg_tint_dark, fRimLight = g_cfg.sg_rim_light;
-    const int fGlare = g_cfg.sg_glare, fTop = g_cfg.sg_top;
-    // TEMP debug backdrop: while temporary tuning is enabled, the capsule lenses a crisp
-    // multicolour diamond mosaic instead of the plain studio gradient, so every bend,
-    // dispersion and rim can be judged against real geometric edges.
-    const bool geoBackdrop = g_cfg.sg_geo;
+    const int fRimLight = g_cfg.sg_rim_light;
+    const bool geoBackdrop = previewBg == 2;
+    const int srPx0 = (int)floorf(sr.left * sc), srPy0 = (int)floorf(sr.top * sc);
     wchar_t kb[512];
-    swprintf_s(kb, L"%d|%d|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
-               pw, ph, sc, fBlur, fRefract, fBend, fDisp, fEdge, fHeight, fLift, fBias,
-               fTint, fTintDark, fRimLight, fGlare, fTop, (int)geoBackdrop);
-    if (g_searchGlassKey != kb || !g_searchGlassBmp) {
+    int kn = swprintf_s(kb, L"search-drop3-realbackdrop|%d|%d|%.3f", pw, ph, sc);
+    auto keyPart = [&](int v) {
+        if (kn > 0 && kn < 500) kn += swprintf_s(kb + kn, (size_t)(512 - kn), L"|%d", v);
+    };
+    keyPart(fBlur); keyPart(fRefract); keyPart(fBend); keyPart(fDisp); keyPart(fEdge); keyPart(fHeight);
+    keyPart(fRimLight); keyPart(g_searchWhiteMask); keyPart((int)geoBackdrop); keyPart(previewBg);
+    keyPart(srPx0); keyPart(srPy0);
+    const bool realBackdrop = previewBg == -1 && !geoBackdrop;
+    keyPart(realBackdrop ? 1 : 0);
+    unsigned int backdropHash = 2166136261u;
+    if (realBackdrop && !g_bgPixels.empty() && g_bgW > 0 && g_bgH > 0) {
+        for (int by = 0; by < g_bgH; by += 3) {
+            const BYTE* row = &g_bgPixels[(size_t)by * g_bgStride];
+            for (int bx = 0; bx < g_bgW; bx += 4) {
+                const BYTE* q = row + (size_t)bx * 4;
+                backdropHash = (backdropHash ^ q[0]) * 16777619u;
+                backdropHash = (backdropHash ^ q[1]) * 16777619u;
+                backdropHash = (backdropHash ^ q[2]) * 16777619u;
+            }
+        }
+    }
+    keyPart((int)backdropHash);
+
+    if (g_searchGlassKey[slot] != kb || !g_searchGlassBmp[slot]) {
         const float S = sc;
         const float blurSigma = (std::max)(0.0f, (float)fBlur * S);
-        const float bevel = (fEdge > 0 ? (float)fEdge * S : (float)fHeight * S * 2.5f);
-        const float bevelField = (std::max)(2.0f, (std::min)(bevel, (float)ph * 0.95f));
-        float amp = bevelField * 0.9f * (std::max)(0.1f, (std::min)((float)fRefract / 32.0f, 2.0f));
-        const float maxOff = (float)fBend * S;
-        if (amp > maxOff) amp = maxOff;
-        const float disp = (float)fDisp / 100.0f;
-
-        // Backdrop: plain studio gradient normally; temporary geometric test picture while
-        // tuning is on (four-colour harlequin diamonds on a pale frosted ground).
-        const size_t n = (size_t)pw * ph;
-        std::vector<float> er(n), eg(n), eb(n), tmp(n);
-        const float cellPx = 6.5f * S;
-        const int srPx0 = (int)lroundf(sr.left * g_scale), srPy0 = (int)lroundf(sr.top * g_scale);
-        for (int y = 0; y < ph; ++y) {
-            const float v = (y + 0.5f) / (float)ph;
-            const float vt = v * v * (3.0f - 2.0f * v);
-            for (int x = 0; x < pw; ++x) {
-                const float u = (x + 0.5f) / (float)pw;
-                const float k = (size_t)y * pw + x;
-                if (geoBackdrop) {
-                    DebugGeoPixel(srPx0 + x, srPy0 + y, er[k], eg[k], eb[k]);
-                } else {
-                    const float side = 0.5f - u;                       // left a touch brighter
-                    const float dx = (u - 0.28f) / 0.34f, dy = (v - 0.18f) / 0.34f;
-                    const float glow = expf(-(dx * dx + dy * dy));   // soft key light, upper-left
-                    er[k] = 0.925f + (0.748f - 0.925f) * vt + 0.012f * side + 0.050f * glow;
-                    eg[k] = 0.946f + (0.786f - 0.946f) * vt + 0.008f * side + 0.040f * glow;
-                    eb[k] = 0.982f + (0.850f - 0.982f) * vt + 0.002f * side + 0.025f * glow;
+        // Three separable box passes approximate a true Gaussian; pick the integer radii
+        // whose summed variance is closest to sigma squared.
+        int blurR[3] = {0, 0, 0};
+        if (blurSigma > 0.2f) {
+            const int base = (std::max)(0, (int)floorf(sqrtf(blurSigma * blurSigma + 0.25f) - 0.5f));
+            double bestErr = 1e30;
+            for (int mask = 0; mask < 8; ++mask) {
+                int rr[3]; double variance = 0.0;
+                for (int k = 0; k < 3; ++k) {
+                    rr[k] = base + ((mask >> k) & 1);
+                    variance += (double)rr[k] * (double)(rr[k] + 1) / 3.0;
+                }
+                const double err = fabs(variance - (double)blurSigma * (double)blurSigma);
+                if (err < bestErr) {
+                    bestErr = err;
+                    for (int k = 0; k < 3; ++k) blurR[k] = rr[k];
                 }
             }
         }
-        // Mild frosted-glass blur of the backdrop, radius tied to fg_blur (box ≈ Gaussian).
-        int br = blurSigma > 0.2f ? (int)lroundf(blurSigma) : 0;
-        if (br > 0) {
-            br = (std::min)(br, (std::max)(1, (ph / 3)));
+        const int blurSupport = blurR[0] + blurR[1] + blurR[2];
+        const float dropBendK = 3.0f;
+        const int maxBendPx = (int)ceilf((float)fBend * dropBendK * S);
+        const int margin = maxBendPx + blurSupport + 4;
+        const int rw = pw + margin * 2, rh = ph + margin * 2;
+        const int ax0 = srPx0 - margin, ay0 = srPy0 - margin;
+        const size_t rn = (size_t)rw * (size_t)rh;
+        std::vector<float> er(rn), eg(rn), eb(rn), tmp(rn);
+        for (int y = 0; y < rh; ++y) {
+            const int sy = ay0 + y;
+            for (int x = 0; x < rw; ++x) {
+                const int sx = ax0 + x;
+                const size_t k = (size_t)y * rw + x;
+                if (previewBg == 1) {
+                    er[k] = 1.0f; eg[k] = 1.0f; eb[k] = 1.0f;
+                } else if (geoBackdrop) {
+                    DebugGeoPixel(sx, sy, er[k], eg[k], eb[k]);
+                } else if (!g_bgPixels.empty() && g_bgW > 0 && g_bgH > 0) {
+                    // Sample the real, clean application pixels behind the sidebar capsule.
+                    // The old synthetic studio gradient painted a grey bottom that existed
+                    // nowhere in the UI, so even a white veil could only turn it grey.
+                    const int bx = sx < 0 ? 0 : (sx >= g_bgW ? g_bgW - 1 : sx);
+                    const int by = sy < 0 ? 0 : (sy >= g_bgH ? g_bgH - 1 : sy);
+                    const BYTE* q = &g_bgPixels[(size_t)by * g_bgStride + (size_t)bx * 4];
+                    const float a = (float)q[3] * (1.0f / 255.0f);
+                    const float inv = a > 0.001f ? 1.0f / (a * 255.0f) : 0.0f;
+                    er[k] = (float)q[2] * inv; eg[k] = (float)q[1] * inv; eb[k] = (float)q[0] * inv;
+                } else {
+                    // No snapshot yet (first paint): the sidebar base is white, not grey.
+                    er[k] = 1.0f; eg[k] = 1.0f; eb[k] = 1.0f;
+                }            }
+        }
+        // A Gaussian is a mix of light, not a mix of gamma-encoded numbers.  Decode before
+        // blurring so a large sigma keeps the brightness of the backdrop instead of sinking
+        // toward a dark grey; encode each sampled channel again before applying the white veil.
+        for (size_t i = 0; i < rn; ++i) {
+            er[i] = GlassSrgbToLinear(er[i]);
+            eg[i] = GlassSrgbToLinear(eg[i]);
+            eb[i] = GlassSrgbToLinear(eb[i]);
+        }
+        if (blurSupport > 0) {
             std::vector<float>* chans[3] = { &er, &eg, &eb };
             for (auto* ch : chans) {
-                BoxBlurH(ch->data(), tmp.data(), pw, ph, br);
-                BoxBlurV(tmp.data(), ch->data(), pw, ph, br);
+                for (int pass = 0; pass < 3; ++pass) {
+                    const int r = blurR[pass];
+                    if (r <= 0) continue;
+                    BoxBlurH(ch->data(), tmp.data(), rw, rh, r);
+                    BoxBlurV(tmp.data(), ch->data(), rw, rh, r);
+                }
             }
         }
         auto sampleAt = [&](float fx, float fy, float& rr, float& gg, float& bb) {
             float gx = fx - 0.5f, gy = fy - 0.5f;
-            gx = (std::max)(0.0f, (std::min)(gx, (float)pw - 1.001f));
-            gy = (std::max)(0.0f, (std::min)(gy, (float)ph - 1.001f));
+            gx = (std::max)(0.0f, (std::min)(gx, (float)rw - 1.001f));
+            gy = (std::max)(0.0f, (std::min)(gy, (float)rh - 1.001f));
             const int x0 = (int)gx, y0 = (int)gy;
-            const int x1 = (std::min)(x0 + 1, pw - 1), y1 = (std::min)(y0 + 1, ph - 1);
+            const int x1 = (std::min)(x0 + 1, rw - 1), y1 = (std::min)(y0 + 1, rh - 1);
             const float tx = gx - x0, ty = gy - y0;
-            const size_t i00 = (size_t)y0 * pw + x0, i10 = (size_t)y0 * pw + x1;
-            const size_t i01 = (size_t)y1 * pw + x0, i11 = (size_t)y1 * pw + x1;
+            const size_t i00 = (size_t)y0 * rw + x0, i10 = (size_t)y0 * rw + x1;
+            const size_t i01 = (size_t)y1 * rw + x0, i11 = (size_t)y1 * rw + x1;
             auto bil = [&](const std::vector<float>& a) {
                 const float a0 = a[i00] + (a[i10] - a[i00]) * tx;
                 const float a1 = a[i01] + (a[i11] - a[i01]) * tx;
@@ -3055,6 +2962,8 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr) {
             rr = bil(er); gg = bil(eg); bb = bil(eb);
         };
 
+        // The signed distance is evaluated in capsule-local pixels (0..pw, 0..ph).
+        // The ROI margin belongs only to the sampling arrays, never to this SDF.
         const float cx = pw * 0.5f, cy = ph * 0.5f, rad = ph * 0.5f;
         auto sdPill = [&](float sx, float sy) -> float {
             const float qx = fabsf(sx - cx) - (cx - rad);
@@ -3065,96 +2974,97 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr) {
             if (ins > 0.0f) ins = 0.0f;
             return -(outside + ins - rad);
         };
-        auto sstep = [](float t) { t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t); return t * t * (3.0f - 2.0f * t); };
-        auto shoulder = [](float v) { if (v <= 0.72f) return v > 0.0f ? v : 0.0f; const float k = 0.28f; return 0.72f + k * (1.0f - expf(-(v - 0.72f) / k)); };
-        const float liftK = (float)fLift / 100.0f, liftB = (float)fBias / 100.0f;
-        const float tint0 = (float)fTint / 100.0f, tintD = (float)fTintDark / 100.0f;
-        const float rimK = (float)fRimLight / 100.0f, topK = (float)fTop / 100.0f, glareK = (float)fGlare / 100.0f;
-        const float glareScale = ph * 0.9f;
-        const float kLensMag = 0.04f;
+        const float minDim = (std::min)((float)pw, (float)ph);
+        const float bevel = fEdge > 0 ? (float)fEdge * S : (float)fHeight * S * 2.5f;
+        const float bevelField = (std::max)(2.0f, (std::min)(bevel, minDim * 0.45f));
+        const float ringField = (std::max)(2.0f, (std::min)(bevelField * 0.6f, minDim * 0.24f));
+        const float refractK = (std::max)(0.1f, (std::min)((float)fRefract / 32.0f, 3.5f));
+        float amp = ringField * 0.45f * refractK;
+        const float maxOff = (float)fBend * dropBendK * S;
+        if (amp > maxOff) amp = maxOff;
+        const float disp = (float)fDisp / 100.0f;
+        const float rimK = (float)fRimLight / 100.0f;
+        const float whiteMask = (std::max)(0.0f, (std::min)((float)g_searchWhiteMask / 100.0f, 1.0f));
 
+        const size_t n = (size_t)pw * (size_t)ph;
         std::vector<BYTE> out(n * 4, 0);
         for (int y = 0; y < ph; ++y) {
-            const float topRow = (std::max)(0.0f, (std::min)(0.28f - (((float)y / (float)ph) - 0.5f) * 1.15f, 1.0f)) * topK;
+            const float fy = y + 0.5f;
             for (int x = 0; x < pw; ++x) {
                 const size_t i = (size_t)y * pw + x;
-                const float d0 = sdPill(x + 0.5f, y + 0.5f);
+                const float fx = x + 0.5f;
+                const float d0 = sdPill(fx, fy);
                 float m = d0 + 0.5f; m = m < 0.0f ? 0.0f : (m > 1.0f ? 1.0f : m);
                 if (m <= 0.001f) continue;
-                float ddx = sdPill(x + 1.5f, y + 0.5f) - sdPill(x - 0.5f, y + 0.5f);
-                float ddy = sdPill(x + 0.5f, y + 1.5f) - sdPill(x + 0.5f, y - 0.5f);
+                float ddx = sdPill(fx + 1.0f, fy) - sdPill(fx - 1.0f, fy);
+                float ddy = sdPill(fx, fy + 1.0f) - sdPill(fx, fy - 1.0f);
                 const float dl = sqrtf(ddx * ddx + ddy * ddy);
                 if (dl > 1e-6f) { ddx /= dl; ddy /= dl; }
-                float tt = 1.0f - d0 / bevelField;
+                float tt = 1.0f - d0 / ringField;
                 tt = tt < 0.0f ? 0.0f : (tt > 1.0f ? 1.0f : tt);
-                const float prof = tt > 0.0f ? powf(tt, 2.4f) : 0.0f;
-                const float ox = ddx * prof * amp - ((float)x + 0.5f - cx) * kLensMag;
-                const float oy = ddy * prof * amp - ((float)y + 0.5f - cy) * kLensMag;
-                float fx = x + 0.5f, fy = y + 0.5f;
-                float cr = 0.9f, cg = 0.92f, cb = 0.95f, junk1, junk2;
-                // Chromatic dispersion: R/G/B sample at slightly different lateral shifts.
-                sampleAt(fx + ox * (1.0f + disp), fy + oy * (1.0f + disp), cr, junk1, junk2);
-                sampleAt(fx + ox, fy + oy, junk1, cg, junk2);
-                sampleAt(fx + ox * (1.0f - disp), fy + oy * (1.0f - disp), junk1, junk2, cb);
-                float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
-                float tint = tint0 + tintD * (std::max)(0.0f, (std::min)((0.30f - lum) * 2.2f, 1.0f));
-                if (tint > 1.0f) tint = 1.0f;
-                float lr = cr * liftK + liftB, lg = cg * liftK + liftB, lb = cb * liftK + liftB;
-                float r = lr * (1.0f - tint) + tint;
-                float g = lg * (1.0f - tint) + 0.995f * tint;
-                float b = lb * (1.0f - tint) + 0.985f * tint;
-                if (glareK > 0.0f) {
-                    const float uu = ((float)x - pw * 0.5f) / glareScale;
-                    const float vv = ((float)y - ph * 0.5f) / glareScale;
-                    const float bd = (uu * 0.62f + vv * 0.78f + 0.05f) / 0.085f;
-                    const float glare = expf(-bd * bd) * m * glareK;
-                    r += glare; g += glare; b += glare;
-                }
-                const float topLight = topRow * m;
-                r += topLight; g += topLight; b += topLight;
-                r = shoulder(r); g = shoulder(g); b = shoulder(b);
-                // Thin directional specular rim hugging the outline (same light-field optics as
-                // the lock-screen password capsule): top lit brightest, sides softer, bottom soft.
+                // Water-drop rim: bend sharply along the outline normal, exactly zero inside.
+                // There is no whole-surface inward pull and no lens magnification at the centre.
+                const float prof = tt > 0.0f ? powf(tt, 2.2f) : 0.0f;
+                const float ox = ddx * prof * amp;
+                const float oy = ddy * prof * amp;
+                float cr = 0.9f, cg = 0.92f, cb = 0.95f, j1, j2;
+                const float sx = margin + fx + ox, sy = margin + fy + oy;
+                sampleAt(sx + ox * disp, sy + oy * disp, cr, j1, j2);
+                sampleAt(sx, sy, j1, cg, j2);
+                sampleAt(sx - ox * disp, sy - oy * disp, j1, j2, cb);
+                cr = GlassLinearToSrgb(cr);
+                cg = GlassLinearToSrgb(cg);
+                cb = GlassLinearToSrgb(cb);
+                // Interior: colourless Gaussian blur + pure white veil.  No brightness lift,
+                // lift bias, coloured tint, shoulder, glare or top sheen are applied.
+                float r = cr + (1.0f - cr) * whiteMask;
+                float g = cg + (1.0f - cg) * whiteMask;
+                float b = cb + (1.0f - cb) * whiteMask;
                 const float facing = ddx * 0.6f + ddy * 0.8f;
-                const float litF = facing > 0.0f ? facing : 0.0f;
+                const float lit = facing > 0.0f ? facing : 0.0f;
                 const float dpx = d0 > 0.0f ? d0 : 0.0f;
-                const float band = expf(-dpx / (1.6f * S));
-                const float hi = band * rimK * 0.9f * 1.7f * (0.30f + 0.70f * powf(litF, 2.0f));
+                // Same thin specular rim as the popup menu (fixed 3-unit rim width).
+                const float rimWidthPx = 0.3f;
+                const float edgeWell = expf(-dpx / (rimWidthPx * 2.18f * S));
+                r *= 1.0f - 0.130f * edgeWell;
+                g *= 1.0f - 0.112f * edgeWell;
+                b *= 1.0f - 0.082f * edgeWell;
+                const float band = expf(-dpx / (rimWidthPx * S));
+                float wt = 1.0f - dpx / (0.9f * bevelField);
+                const float wide = wt > 0.0f ? wt * wt * wt : 0.0f;
+                const float hi = band * rimK * 0.9f * 1.7f * (0.88f + 0.12f * lit * lit) + wide * rimK * 0.14f;
                 r += (1.0f - r) * hi; g += (1.0f - g) * hi; b += (1.0f - b) * hi;
                 r = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
                 g = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
                 b = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
-                // Interleaved-gradient dither (+-0.5 LSB) against contour bands in the soft bevel.
                 float n0 = 0.06711056f * (float)x + 0.00583715f * (float)y;
                 n0 -= floorf(n0);
                 float n1 = 52.9829189f * n0;
                 n1 -= floorf(n1);
                 const float dn = n1 - 0.5f;
                 BYTE* q = &out[i * 4];
-                auto toByte = [&](float v, float a) { return (BYTE)(std::max)(0.0f, (std::min)(v * a * 255.0f + 0.5f + dn, 255.0f)); };
-                q[0] = toByte(b, m); q[1] = toByte(g, m); q[2] = toByte(r, m);
+                auto toByte = [&](float v) { return (BYTE)(std::max)(0.0f, (std::min)(v * m * 255.0f + 0.5f + dn, 255.0f)); };
+                q[0] = toByte(b); q[1] = toByte(g); q[2] = toByte(r);
                 q[3] = (BYTE)(std::max)(0.0f, (std::min)(m * 255.0f + 0.5f, 255.0f));
             }
         }
         ComPtr<IWICBitmap> bmp;
-        if (FAILED(g_wic->CreateBitmapFromMemory(pw, ph, GUID_WICPixelFormat32bppPBGRA, (UINT)(pw * 4), (UINT)out.size(), out.data(), &bmp))) return false;
-        g_searchGlassBmp = bmp;
-        g_searchGlassKey = kb;
+        HRESULT hsm = g_wic->CreateBitmapFromMemory(pw, ph, GUID_WICPixelFormat32bppPBGRA, (UINT)(pw * 4), (UINT)out.size(), out.data(), &bmp);
+        if (FAILED(hsm)) return false;
+        g_searchGlassBmp[slot] = bmp;
+        g_searchGlassKey[slot] = kb;
     }
     ComPtr<ID2D1Bitmap> d2b;
-    if (FAILED(g_rt->CreateBitmapFromWicBitmap(g_searchGlassBmp.Get(), nullptr, &d2b))) return false;
+    HRESULT hsd = g_rt->CreateBitmapFromWicBitmap(g_searchGlassBmp[slot].Get(), nullptr, &d2b);
+    if (FAILED(hsd)) return false;
     g_rt->DrawBitmap(d2b.Get(), sr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     return true;
 }
 
 // ---- Liquid glass for settings controls ------------------------------------------------
 // TRUE backdrop glass: the lens reads the application's own rendered pixels behind the
-// control.  There is no synthetic scenery, no coloured underlay and no white fill.  The
-// snapshot below is painted WITHOUT controls, so each lens sees only the real page
-// background (card colour, text, wallpaper preview, anything that later sits underneath).
-static std::vector<BYTE> g_bgPixels;
-static UINT g_bgStride = 0;
-static int g_bgW = 0, g_bgH = 0;
+// control.  The clean snapshot is painted WITHOUT controls, so each lens sees only the
+// real page background (card colour, text, wallpaper preview, anything underneath).
 
 #include "popup_glass.inc"
 
@@ -3578,7 +3488,6 @@ static void PaintSearchOnly() {
     }
     FillRect(gp.left, gp.top, gp.right, gp.bottom, Col(0.95f, 0.97f, 1.0f, 0.34f), kGlassRadius);
     FillRect(gp.left, gp.top, gp.right, gp.top + 96.f, Col(1.0f, 1.0f, 1.0f, 0.11f));
-    if (g_cfg.sg_geo) DrawDebugGeoPattern();
     PaintSearchField(false);
     g_rt->PopAxisAlignedClip();
     HRESULT hr = g_rt->EndDraw();
@@ -3821,7 +3730,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_weLoaded = false;
             g_popupUid = 0;
             g_wpPopupAnchor = D2D1::RectF(0, 0, 0, 0);
-            if (target.page == 6 && target.tab >= 0) g_glassDebugTab = target.tab;
             g_page = target.page;
             if (target.uid != 0) {
                 g_jumpUid = target.uid;
@@ -3894,37 +3802,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetDirty();
             return 0;
         }
-        case H_VERSION: {
-            const ULONGLONG now = GetTickCount64();
-            if (g_versionClicks == 0 || now - g_versionClickTick > 1500) g_versionClicks = 0;
-            ++g_versionClicks;
-            g_versionClickTick = now;
-            if (g_versionClicks >= 5) {
-                g_versionClicks = 0;
-                if (!g_debugEntry) {
-                    g_debugEntry = true;       // reveal the Debug mode switch at the bottom of About
-                } else {
-                    g_debugEntry = false;      // hide the switch and switch Advanced off
-                    g_debugMode = false;
-                    if (g_page == 4 || g_page == 6) g_page = 5;
-                }
-                SaveDebugUi();
-                g_hover = -1;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
         case H_TOGGLE:
             if (h.ptr) {
                 *(bool*)h.ptr = !*(bool*)h.ptr;
-                if (h.uid == 48) {
-                    if (!g_debugMode && (g_page == 4 || g_page == 6)) g_page = 5;
-                    SaveDebugUi();
-                    g_hover = -1;
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (h.uid == 46 && !g_cfg.tune_enabled && g_page == 6) g_page = 4;
                 SetDirty();
             }
             return 0;
@@ -4244,11 +4124,16 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         }
     }
     g_cfg = Config::Load(GetConfigPath());
+    // The search material accepts the same refraction ceiling as the menu material.
+    const std::wstring liquidPath = PathJoin(GlassDataDir(), L"LiquidGlass.ini");
+    const int rawSearchRefract = (int)GetPrivateProfileIntW(L"appearance", L"sg_refract",
+        (UINT)g_cfg.sg_refract, liquidPath.c_str());
+    g_cfg.sg_refract = std::max(0, std::min(150, rawSearchRefract));
     // Frame-rate presets changed: migrate old saved choices to their new values.
     if (g_cfg.wp_fps == 24) { g_cfg.wp_fps = 15; SaveConfig(); }
     else if (g_cfg.wp_fps == 48) { g_cfg.wp_fps = 30; SaveConfig(); }
     LoadPopupGlass();
-    LoadDebugUi();
+    LoadSearchDevGlass();
     g_zh = IsZh(g_cfg);
     g_langIdx = LanguageSelection(g_cfg.language);
     g_langId = ResolveLanguage(g_cfg.language);
@@ -4278,6 +4163,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     else if (_wcsicmp(argV[i], L"--popup") == 0 && i + 1 < argC) g_shotPopupUid = _wtoi(argV[++i]);
         }
         if (argV) LocalFree(argV);
+        if (!IsUserPage(g_page)) g_page = 5;
         if (!shotPath.empty()) {
             OffscreenShot(shotPath);
             return 0;
@@ -4298,7 +4184,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // so the shell/DWM recognises it as a normal app window: minimize/close
     // and maximize/restore can use their native animations, and maximize fills
     // the work area instead of the whole screen.
-    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, kClass, L"Mac-LockScreen Settings", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, hInst, nullptr);
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, kClass, L"MacLockScreenSetting", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
     SetTimer(g_hwnd, 1338, 1000, nullptr);
     g_scale = GetDpiForWindow(g_hwnd) / 96.0f;

@@ -1,4 +1,4 @@
-﻿# Assemble the uncompressed portable folder from the built binaries and clean defaults.
+# Assemble the uncompressed portable folder from the built binaries and clean defaults.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-portable.ps1 [-Force]
 # Output: dist\Mac-LockScreen-Portable\
 param(
@@ -18,7 +18,7 @@ if (Test-Path -LiteralPath $OutputDirectory) {
     Remove-Item -LiteralPath $OutputDirectory -Recurse -Force
 }
 
-$binaries = @('MacLockScreen.exe', 'MacLockScreenConfig.exe', 'MacLockScreenGuard.exe')
+$binaries = @('MacLockScreen.exe', 'MacLockScreenSetting.exe', 'MacLockScreenGuard.exe')
 $runtime  = @('cp_probe\MacLockScreenCP.dll', 'cp_probe\probe.on')
 $scripts  = @('restore-native.bat', 'restore-native.ps1')
 $defaults = @('config.ini')

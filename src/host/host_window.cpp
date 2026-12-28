@@ -1209,22 +1209,26 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                 filled = true;
             }
         }
-        if (!filled && (video || scene)) {
-            // No live frame yet: sample the exact still that DrawBackground is displaying.
+        if (!filled) {
+            // Always prefer the still that DrawBackground is actually displaying. In particular,
+            // during the first-boot static phase a dynamic wallpaper is displayed from its cached
+            // native-resolution snapshot with video == scene == nullptr. Re-resolving the wallpaper
+            // there picked Wallpaper Engine's square catalogue preview.jpg instead, so the glass
+            // refracted / measured contrast against a different picture than the one on screen.
             if (bgStillSource) {
                 sampleSrc(bgStillSource.Get());
-            } else {
+            } else if (video || scene) {
                 for (size_t i = 0; i < (size_t)rw * rh; ++i) {
                     bg[i * 3 + 0] = 0.075f;
                     bg[i * 3 + 1] = 0.090f;
                     bg[i * 3 + 2] = 0.115f;
                 }
-            }
-        } else if (!filled) {
-            std::wstring bgPath = ResolveBackgroundImage(monIndex, w, h);
-            if (!bgPath.empty()) {
-                auto src = (bgFit && !video && !scene) ? g_wic.LoadFit(bgPath, w, h) : g_wic.LoadCover(bgPath, w, h);
-                sampleSrc(src.Get());
+            } else {
+                std::wstring bgPath = ResolveBackgroundImage(monIndex, w, h);
+                if (!bgPath.empty()) {
+                    auto src = (bgFit && !video && !scene) ? g_wic.LoadFit(bgPath, w, h) : g_wic.LoadCover(bgPath, w, h);
+                    sampleSrc(src.Get());
+                }
             }
         }
     }
@@ -1553,11 +1557,15 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
     // Because bm and its gradient are smooth functions, the shift rises smoothly at the outline,
     // peaks a little inside the bevel and falls to zero gradually (~3 sigma in) - there is no
     // hard band edge; the stroke interior is just the unobstructed (blurred) wallpaper.
-    // Knobs: glass_refract = glass thickness in px (24 = default; stronger lensing),
-    //        glass_height  = bevel width (sigma of the height field),
-    //        glass_bend    = safety cap of the displacement in px,
-    //        glass_dispersion = R/G/B displacement ±%.
-    float maxOff = (float)f_bend * s;             // max displacement in px (cap)
+    // Knobs: glass_refract / fg_refract = strength of the compact droplet rim,
+    //        glass_height / fg_height   = fallback bevel when no explicit ring width is set,
+    //        glass_bend / fg_bend       = safety cap of the displacement in px,
+    //        glass_dispersion / fg_dispersion = R/G/B displacement ±%.
+    // Match the menu/search droplet optics: the strength ceiling is 3.5 (at refract=112),
+    // and the max-bend control reserves three pixels of travel per bend unit.
+    const float kDropBendK = 3.0f;
+    const float refractK = ClampF((float)f_refract / 32.0f, 0.1f, 3.5f);
+    float maxOff = (float)f_bend * kDropBendK * s;             // max displacement in px (cap)
     float thickness = (float)f_refract * s * scaleK;   // glass thickness, px
     const float kIor = 1.5f;                                // glass index of refraction
     float disp = (float)f_dispersion / 100.0f;    // ± chromatic dispersion
@@ -1650,16 +1658,18 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
     }
 
     // ---- 4) composite -------------------------------------------------------------------------
-    // Lens knobs for the password pill (SDF model): bevel = slope width (fg_height), edge = peak
-    // displacement factor (fg_refract, 0.9 at 32 = the reference value), capped by fg_bend.
-    // Edge refraction width (px): fg_edge uses the same ring model as the clock (glass_edge):
-    // outer refraction ring that hands over smoothly to the frosted Gaussian interior; 0 = old height-field bevel.
+    // Lens knobs for the password pill (SDF model), using the same compact droplet rim as the
+    // popup menus and search field: the optical skin is the outer 60% of the bevel, bends along
+    // the SDF normal with a t^2.2 profile and leaves the interior optically flat.
     float bevelField = g_cfg.fg_edge > 0 ? (float)g_cfg.fg_edge * s : (float)f_height * s * 2.5f;
     if (bevelField < 2.0f) bevelField = 2.0f;
-    if (bevelField > rh * 0.95f) bevelField = rh * 0.95f;
-    float ampField = bevelField * 0.9f * ClampF((float)f_refract / 32.0f, 0.15f, 2.0f);
+    const float pillMinDim = (float)(rw < rh ? rw : rh);
+    if (bevelField > pillMinDim * 0.45f) bevelField = pillMinDim * 0.45f;
+    float ringField = bevelField * 0.6f;
+    if (ringField < 2.0f) ringField = 2.0f;
+    if (ringField > pillMinDim * 0.24f) ringField = pillMinDim * 0.24f;
+    float ampField = ringField * 0.45f * refractK;
     if (ampField > maxOff) ampField = maxOff;
-    const float kLensMag = 0.04f;      // slight centre magnification (reference: 3-6 %)
     std::vector<BYTE> out((size_t)rw * rh * 4, 0);
     // Loop-invariant parts of the glass model (powf / divisions used to sit inside the per-pixel loop).
     const float liftK = (float)f_lift / 100.0f, liftB = (float)f_bias / 100.0f;
@@ -1668,7 +1678,11 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
     const float rimK2 = (float)f_rim_light / 100.0f * ((float)f_rim_dark / 100.0f);
     const bool edgeModel = f_edge > 0 && !bgSharp.empty();
     const float edgeW = edgeModel ? (float)f_edge * s * scaleK : 1.0f;                         // bevel width px
-    float edgeAmp = edgeW * 0.9f * ClampF((float)f_refract / 32.0f, 0.1f, 2.0f);                // peak inward shift at the outline
+    float ringW = edgeW * 0.6f;                                                                // optical skin: outer 60% of bevel
+    if (ringW < 2.0f) ringW = 2.0f;
+    const float glyphMinDim = (float)(rw < rh ? rw : rh);
+    if (ringW > glyphMinDim * 0.24f) ringW = glyphMinDim * 0.24f;
+    float edgeAmp = ringW * 0.45f * refractK;                                                   // peak inward shift at the outline
     if (edgeAmp > maxOff) edgeAmp = maxOff;
     float darkK = 0.0f, darkDk = 0.0f, darkLiftB = 0.0f;
     if (darkGlass) {
@@ -1694,22 +1708,15 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
             float edgeProf = 0.0f;      // 0 = interior (flat / frosted), 1 = outermost edge (refracting ring)
             float dpx0 = -1.0f;         // distance (px) to the outline, for the rim highlight band
             if (edgeModel) {
-                // Liquid-Glass edge ring (ported from guanmo-ai/design-style 014 "Liquid Glass" lens):
-                // every glyph edge gets a bevel ring of width E; the displacement grows as t^2.4 toward
-                // the outline and vanishes smoothly in the interior, which stays plain frosted blur.
-                //   t = clamp(1 - d / E)   d = distance (px) to the glyph outline, positive inside
-                //   offset = inwardNormal * t^2.4 * E*edge   (samples further inside near the edge)
-                // The normal is the gradient of the distance field. On the stroke centre line (medial
-                // axis) two edges compete and the normal flips: dirW fades the effect to zero there so
-                // there is no visible seam line down the middle of a stroke.
-                // Warp direction: gradient of the Gaussian-blurred mask (bm). bm is C-infinity and
-                // symmetric across a stroke, so its normal rotates smoothly round every curve and
-                // simply vanishes on the centre line - unlike the distance-field gradient, which
-                // flips sign there, or the max-filter wloc, whose plateaus left faceted corners.
+                // Compact water-drop rim, matching the popup menu/search lens: only the outer skin
+                // of the bevel bends, sharply along the inward normal with a t^2.2 falloff. The
+                // centre of each stroke stays optically flat (no whole-surface pull or magnification).
+                // The normal comes from the smooth Gaussian-blurred glyph field; its confidence
+                // fades the rim at the stroke centre line so the two sides never meet in a seam.
                 if (glen > 1e-6f) { ex = gx / glen; ey = gy / glen; }
-                float tt = Clamp01(1.0f - gdist[i] / edgeW);
+                float tt = Clamp01(1.0f - gdist[i] / ringW);
                 dpx0 = gdist[i];
-                edgeProf = tt > 0.0f ? powf(tt, 2.4f) : 0.0f;
+                edgeProf = tt > 0.0f ? powf(tt, 2.2f) : 0.0f;
                 // Ring fades out where the blurred mask approaches full coverage (deep inside a
                 // stroke): smooth function of bm, so no seam / crease at the stroke centre line.
                 // Ring weight follows the gradient magnitude of the Gaussian-blurred mask: it is
@@ -1724,14 +1731,10 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                 ox = ex * edgeProf * edgeAmp;
                 oy = ey * edgeProf * edgeAmp;
             } else if (field) {
-                // ---- Liquid-Glass edge lensing (ported from guanmo-ai/design-style 014 ·
-                // Liquid Glass, images/glass.py): the pill is a rounded slab described by its SDF;
-                // refraction only happens inside the bevel band, with the displacement growing as
-                // t^2.4 toward the outline; the interior stays flat (only a slight zoom). This is
-                // the Apple Liquid-Glass look: the straight-through middle stays crisp and the
-                // edge bends the backdrop, instead of the whole slab acting as a wavy lens.
-                //   t = clamp(1 - d / bevel)            0 = flat interior, 1 = outermost edge
-                //   offset = inwardNormal * t^2.4 * bevel*edge - (p - centre) * mag
+                // Compact water-drop lens on the capsule SDF, identical to the popup menu optics:
+                // refraction is confined to the outer 60% of the bevel, bends along the rounded
+                // SDF normal with a t^2.2 profile, and falls to exactly zero toward the interior.
+                // There is no whole-surface pull: the centre stays optically flat.
                 const float rw2 = rw * 0.5f, rh2 = rh * 0.5f, rad = rh2;
                 auto sdPill = [&](float sx, float sy) -> float {
                     float qx = fabsf(sx - rw2) - (rw2 - rad);
@@ -1747,12 +1750,12 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                 float ddy = sdPill(x + 0.5f, y + 1.5f) - sdPill(x + 0.5f, y - 0.5f);
                 float dl = sqrtf(ddx * ddx + ddy * ddy);
                 if (dl > 1e-6f) { ddx /= dl; ddy /= dl; }
-                float tt = Clamp01(1.0f - d0 / bevelField);
-                float prof = tt > 0.0f ? powf(tt, 2.4f) : 0.0f;
-                ox = ddx * prof * ampField - ((float)x + 0.5f - rw2) * kLensMag;
-                oy = ddy * prof * ampField - ((float)y + 0.5f - rh2) * kLensMag;
+                float tt = Clamp01(1.0f - d0 / ringField);
+                float prof = tt > 0.0f ? powf(tt, 2.2f) : 0.0f;
+                ox = ddx * prof * ampField;
+                oy = ddy * prof * ampField;
                 // same edge-ring contract as the clock glyphs: (ddx,ddy) is the inward SDF normal,
-                // prof the t^2.4 bevel weight, d0 the distance to the pill outline. A convex pill's
+                // prof the t^2.2 rim weight, d0 the distance to the pill outline. A convex pill's
                 // SDF gradient is well defined everywhere, so no fade term is needed.
                 dpx0 = d0;
                 ex = ddx; ey = ddy;
@@ -2114,6 +2117,7 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
                g_cfg.glass_blur, g_cfg.glass_tint, g_cfg.glass_tint_dark, g_cfg.glass_lift, g_cfg.glass_bias, g_cfg.glass_dark,
                g_cfg.glass_glare, g_cfg.glass_top, g_cfg.dim, g_cfg.auto_invert ? 3 : g_cfg.theme_text);
     std::wstring key = date + kb;
+    key += L"|" + std::to_wstring(g_cfg.date_blur) + L"|" + std::to_wstring(g_cfg.date_white_mask);
     if (!video && !scene && dateGlass && key == dateGlassKey) return true;
     {
         const ULONGLONG tNow = GetTickCount64();
@@ -2129,9 +2133,10 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
         return false;
     DWRITE_TEXT_METRICS mm{};
     probe->GetMetrics(&mm);
-    float sigma = (float)g_cfg.glass_blur * s * (float)g_cfg.clock_scale;
-    if (sigma < 6.0f) sigma = 6.0f;      // a visible frost even when the wallpaper's own blur knob is 0
-    if (sigma > 24.0f) sigma = 24.0f;
+    // The date has its own Gaussian blur, independent of the clock's liquid-glass backdrop.
+    // Unlike the old fixed frost, zero really means an unblurred wallpaper sample.
+    float sigma = (float)g_cfg.date_blur * s * (float)g_cfg.clock_scale;
+    if (sigma > 96.0f) sigma = 96.0f;
     float padX = 12.0f * s + sigma * 2.2f, padY = 8.0f * s + sigma * 2.2f;
     int halfW = (int)ceilf(mm.width * 0.5f + padX);
     int halfH = (int)ceilf(mm.height * 0.5f + padY);
@@ -2216,10 +2221,16 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
             }
         }
         if (!filled) {
-            std::wstring bp = ResolveBackgroundImage(monIndex, w, h);
-            if (!bp.empty()) {
-                auto src = (bgFit && !video && !scene) ? g_wic.LoadFit(bp, w, h) : g_wic.LoadCover(bp, w, h);
-                sampleSrc(src.Get());
+            // The date glass must read the displayed still too: on first boot that is the dynamic
+            // wallpaper's native HD snapshot, not a freshly resolved catalogue preview image.
+            if (bgStillSource) {
+                sampleSrc(bgStillSource.Get());
+            } else {
+                std::wstring bp = ResolveBackgroundImage(monIndex, w, h);
+                if (!bp.empty()) {
+                    auto src = (bgFit && !video && !scene) ? g_wic.LoadFit(bp, w, h) : g_wic.LoadCover(bp, w, h);
+                    sampleSrc(src.Get());
+                }
             }
         }
     }
@@ -2245,6 +2256,7 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
     const float liftK = (float)g_cfg.glass_lift / 100.0f, liftB = (float)g_cfg.glass_bias / 100.0f;
     const float tint0 = (float)g_cfg.glass_tint / 100.0f, tintD = (float)g_cfg.glass_tint_dark / 100.0f;
     const float glareK = (float)g_cfg.glass_glare / 100.0f, topK = (float)g_cfg.glass_top / 100.0f;
+    const float dateWhiteK = Clamp01((float)g_cfg.date_white_mask / 100.0f);
     float darkK = 0.0f, darkDk = 0.0f, darkLiftB = 0.0f;
     if (darkGlass) {
         darkK = liftK > 0.05f ? powf(1.0f / liftK, 1.5f) : 0.0f;
@@ -2289,6 +2301,12 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
             }
             float topLight = topRow * m;
             r += topLight; g += topLight; b += topLight;
+            if (dateWhiteK > 0.0f) {
+                // Extra pure-white veil on top of the date's original colour (both light and dark glass).
+                r = r * (1.0f - dateWhiteK) + dateWhiteK;
+                g = g * (1.0f - dateWhiteK) + dateWhiteK;
+                b = b * (1.0f - dateWhiteK) + dateWhiteK;
+            }
             r = Clamp01(r); g = Clamp01(g); b = Clamp01(b);
             BYTE* q = &out[i * 4];
             q[0] = (BYTE)(b * m * 255.0f + 0.5f);
@@ -2785,41 +2803,26 @@ std::vector<TuneParam>& TuneTable() {
         I(L"折射强度", L"Refraction", &g_cfg.glass_refract, 0, 100, 2);
         I(L"最大偏移", L"Max bend", &g_cfg.glass_bend, 0, 80, 1);
         I(L"色散", L"Dispersion", &g_cfg.glass_dispersion, 0, 100, 2);
-        I(L"背景模糊", L"Glass blur", &g_cfg.glass_blur, 0, 40, 1);
-        I(L"高度场模糊", L"Height blur", &g_cfg.glass_height, 0, 24, 1);
+        I(L"背景模糊sigma(px)", L"Backdrop blur sigma (px)", &g_cfg.glass_blur, 0, 40, 1);
         I(L"边缘折射宽度(px)", L"Edge ring width (px)", &g_cfg.glass_edge, 0, 60, 1);
         I(L"光环宽度×0.1", L"Rim blur", &g_cfg.glass_rim, 0, 80, 1);
-        I(L"奶白底色", L"Milky tint", &g_cfg.glass_tint, 0, 60, 1);
-        I(L"暗底加白", L"Dark boost", &g_cfg.glass_tint_dark, 0, 60, 1);
         I(L"背景提亮", L"Brightness", &g_cfg.glass_lift, 0, 400, 10);
         I(L"深色玻璃不透明度", L"Dark glass opacity", &g_cfg.glass_dark, 0, 100, 5);
         I(L"提亮偏置", L"Lift bias", &g_cfg.glass_bias, 0, 30, 1);
         I(L"边缘光强度", L"Rim light", &g_cfg.glass_rim_light, 0, 300, 10);
-        I(L"边缘光基础", L"Rim base", &g_cfg.glass_rim_base, 0, 100, 5);
-        I(L"边缘光镜面", L"Rim specular", &g_cfg.glass_rim_spec, 0, 300, 10);
-        I(L"边缘阴影", L"Rim shadow", &g_cfg.glass_rim_dark, 0, 100, 2);
-        I(L"斜向高光", L"Glare", &g_cfg.glass_glare, 0, 50, 1);
-        I(L"顶部受光", L"Top light", &g_cfg.glass_top, 0, 50, 1);
         I(L"刷新延迟(ms) 0=每帧", L"Refresh delay (ms) 0=every frame", &g_cfg.glass_refresh_ms, 0, 500, 5);
         H(L"输入框液态玻璃", L"Input glass");
+        I(L"边缘折射宽度(px)", L"Edge ring width (px)", &g_cfg.fg_edge, 0, 60, 1);
         I(L"折射强度", L"Refraction", &g_cfg.fg_refract, 0, 100, 2);
         I(L"最大偏移", L"Max bend", &g_cfg.fg_bend, 0, 80, 1);
         I(L"色散", L"Dispersion", &g_cfg.fg_dispersion, 0, 100, 2);
-        I(L"背景模糊", L"Glass blur", &g_cfg.fg_blur, 0, 40, 1);
-        I(L"高度场模糊", L"Height blur", &g_cfg.fg_height, 0, 24, 1);
-        I(L"边缘折射宽度(px)", L"Edge ring width (px)", &g_cfg.fg_edge, 0, 60, 1);
+        I(L"背景模糊sigma(px)", L"Backdrop blur sigma (px)", &g_cfg.fg_blur, 0, 40, 1);
         I(L"光环宽度×0.1", L"Rim blur", &g_cfg.fg_rim, 0, 80, 1);
-        I(L"奶白底色", L"Milky tint", &g_cfg.fg_tint, 0, 60, 1);
-        I(L"暗底加白", L"Dark boost", &g_cfg.fg_tint_dark, 0, 60, 1);
         I(L"背景压暗强度", L"Darken power", &g_cfg.fg_lift, 0, 400, 10);
         I(L"深色不透明度", L"Dark opacity", &g_cfg.fg_dark, 0, 100, 5);
         I(L"提亮偏置", L"Lift bias", &g_cfg.fg_bias, 0, 30, 1);
         I(L"边缘光强度", L"Rim light", &g_cfg.fg_rim_light, 0, 300, 10);
-        I(L"边缘光基础", L"Rim base", &g_cfg.fg_rim_base, 0, 100, 5);
-        I(L"边缘光镜面", L"Rim specular", &g_cfg.fg_rim_spec, 0, 300, 10);
-        I(L"边缘阴影", L"Rim shadow", &g_cfg.fg_rim_dark, 0, 100, 2);
-        I(L"斜向高光", L"Glare", &g_cfg.fg_glare, 0, 50, 1);
-        I(L"顶部受光", L"Top light", &g_cfg.fg_top, 0, 50, 1);
+        I(L"刷新延迟(ms) 0=每帧", L"Refresh delay (ms) 0=every frame", &g_cfg.glass_refresh_ms, 0, 500, 5);
         H(L"深色输入框玻璃（背景色柔光边）", L"Dark input glass");
         I(L"深色压暗程度%", L"Dark dim %", &g_cfg.fgd_dim, 0, 100, 2);
         I(L"边缘亮色强度%", L"Dark rim strength %", &g_cfg.fgd_rim, 0, 300, 5);
