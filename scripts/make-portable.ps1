@@ -50,7 +50,7 @@ foreach ($f in $tuning) {
     Copy-Item -LiteralPath (Join-Path $defaultRoot (Join-Path 'data' $f)) -Destination $dest -Force
     (Get-Item -LiteralPath $dest -Force).Attributes = 'Archive'
 }
-Copy-Item -LiteralPath (Join-Path $root 'packaging\README-Portable.txt') -Destination (Join-Path $OutputDirectory '使用说明.txt')
+Copy-Item -LiteralPath (Join-Path $root 'packaging\readme.md') -Destination (Join-Path $OutputDirectory 'readme.md')
 
 # Clean package only: no fonts, user settings, legacy install state, logs, cache or debug state.
 # Do not add a build manifest or other build-info file to the distributable.
