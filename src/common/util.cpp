@@ -291,7 +291,10 @@ std::wstring FormatTimePattern(int h, int m, int s, bool h24) {
 std::wstring FormatTimePattern(int h, int m, int s, bool h24, int lang) {
     SYSTEMTIME st{};
     st.wYear = 2000; st.wMonth = 1; st.wDay = 1; st.wHour = (WORD)h; st.wMinute = (WORD)m; st.wSecond = (WORD)(s < 0 ? 0 : s);
-    const wchar_t* fmt = h24 ? (s >= 0 ? L"HH:mm:ss" : L"HH:mm") : (s >= 0 ? L"h:mm:ss tt" : L"h:mm tt");
+    // Turning off 24-hour mode switches to a 12-hour clock (1–12) only.  Do not add
+    // AM/PM or localized day-period text: the lock-screen face shows digits alone.
+    const wchar_t* fmt = h24 ? (s >= 0 ? L"HH:mm:ss" : L"HH:mm")
+                       : (s >= 0 ? L"h:mm:ss" : L"h:mm");
     wchar_t buf[128] = {};
     int n = GetTimeFormatEx(LanguageLocale(lang), 0, &st, fmt, buf, 128);
     if (n > 0) return std::wstring(buf, (size_t)n - 1);

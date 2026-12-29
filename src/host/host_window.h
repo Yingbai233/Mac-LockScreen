@@ -9,6 +9,7 @@ struct LockState {
     std::wstring password;
     bool error = false;
     ULONGLONG errorTick = 0;
+    bool lockedOut = false;         // OS temporarily locked the account: stop submitting until Esc
     bool submitting = false;
     ULONGLONG submitTick = 0;
     bool verified = false;          // CP pre-check passed: progress bar is filling
@@ -79,6 +80,14 @@ public:
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> fieldGlass; // Liquid-Glass password field (same optics as the clock)
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> fieldRim;
     std::wstring fieldGlassKey;
+    // Second, persistent variant of the same pill with the submit ring/arrow cut out.  It is
+    // prepared while the field is empty, so the first typed character only selects a ready
+    // bitmap instead of running the optical bake inside the keystroke frame.
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> fieldArrowGlass;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> fieldArrowRim;
+    std::wstring fieldArrowGlassKey;
+    bool fieldArrowGlassDark = false;
+    ULONGLONG lastFieldArrowBake = 0;
     // cache of text-derived glass fields (mask blur / distance field / rim ring): valid while the
     // text and the material knobs are unchanged (see BakeGlassSurface)
     std::wstring glassFieldKey;
@@ -153,7 +162,10 @@ public:
                           const std::wstring* rimText, float rimFontSize,
                           Microsoft::WRL::ComPtr<ID2D1Bitmap1>& outGlass, Microsoft::WRL::ComPtr<ID2D1Bitmap1>& outRim, float darkThresh,
                           bool* outDarkGlass, bool field = false, const std::vector<float>* cutMask = nullptr);
-    bool BuildFieldGlass(bool showArrow = false);                           // Liquid-Glass password pill: rounded-rect mask -> BakeGlassSurface
+    // Liquid-Glass password pill: rounded-rect mask -> BakeGlassSurface.  shakeDx is the
+    // whole-pixel error-shake offset; shifting the baked pill without re-sampling the background
+    // at its new position would make the wallpaper inside the pill lag behind the shake.
+    bool BuildFieldGlass(bool showArrow = false, float shakeDx = 0.0f);
     void Paint();
     std::wstring Signature(ULONGLONG now) const;
     bool IsAnimating(ULONGLONG now) const;

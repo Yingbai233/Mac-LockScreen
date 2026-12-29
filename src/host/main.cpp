@@ -726,6 +726,7 @@ static void DoAccept(ULONGLONG now) {
     g_state.accepted = true;
     g_state.acceptedTick = now;
     g_state.error = false;
+    g_state.lockedOut = false;
     g_state.powerMode = 0;
     if (g_cpMode && !g_loginPendingEvent) {
         g_loginPendingEvent = CreateEventW(nullptr, TRUE, FALSE, kLoginPendingEvent);
@@ -750,13 +751,14 @@ static void DoVerified(ULONGLONG now) {
     g_state.verified = true;
     g_state.verifiedTick = now;
     g_state.error = false;
+    g_state.lockedOut = false;
     g_state.powerMode = 0;
     LogLine(L"verified -> progress bar filling");
     StartRevealOverlay();
 }
 
 void ActionSubmit() {
-    if (g_state.submitting || g_state.accepted || g_state.password.empty()) return;
+    if (g_state.submitting || g_state.accepted || g_state.lockedOut || g_state.password.empty()) return;
     ULONGLONG now = GetTickCount64();
     g_state.submitting = true;
     g_state.submitTick = now;
@@ -901,7 +903,10 @@ void OnLiveConfigChanged() {
                 lw->clockGlassKey.clear();
                 lw->dateGlassKey.clear();
             }
-            if (chFgMat || chInk) lw->fieldGlassKey.clear();
+            if (chFgMat || chInk) {
+                lw->fieldGlassKey.clear();
+                lw->fieldArrowGlassKey.clear();
+            }
         }
         lw->lastSig.clear();
         lw->Paint();
@@ -970,7 +975,7 @@ static void OnPrimaryClick(LockWindow* lw, float x, float y) {
         PaintNow();
         return;
     }
-    if (g_state.submitting) return;
+    if (g_state.submitting || g_state.lockedOut) return;
     if (lw->hasSubmitHit && InRect(lw->hitSubmit, x, y)) {
         ActionSubmit();
         PaintNow();
@@ -1045,6 +1050,8 @@ static DWORD WINAPI PipeThread(LPVOID) {
                 PostMessageW(g_primaryHwnd, WM_APP + 1, 1, 0);
             } else if (line == "VERDICT verified") {
                 PostMessageW(g_primaryHwnd, WM_APP + 1, 2, 0);
+            } else if (line == "VERDICT locked") {
+                PostMessageW(g_primaryHwnd, WM_APP + 1, 3, 0);
             } else if (line == "VERDICT wrong") {
                 PostMessageW(g_primaryHwnd, WM_APP + 1, 0, 0);
             } else if (line == "CLOSE") {
@@ -1631,11 +1638,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         wchar_t ch = (wchar_t)wp;
-        if (ch >= 32 && ch != 127 && !g_state.submitting && !g_state.accepted && g_state.password.size() < 128) {
+        if (ch >= 32 && ch != 127 && !g_state.submitting && !g_state.accepted && !g_state.lockedOut && g_state.password.size() < 128) {
             g_state.password.push_back(ch);
             g_state.error = false;
             g_state.powerMode = 0;
-            lw->Paint();
+            // Let OnTimer coalesce this state change with the next animation/frame tick.  A
+            // synchronous full Paint here used to add an extra 15-47 ms frame on every key.
         }
         return 0;
     }
@@ -1647,9 +1655,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == VK_BACK) {
-            if (!g_state.submitting && !g_state.accepted && !g_state.password.empty()) {
+            if (!g_state.submitting && !g_state.accepted && !g_state.lockedOut && !g_state.password.empty()) {
                 g_state.password.pop_back();
-                lw->Paint();
             }
         } else if (wp == VK_RETURN) {
             ActionSubmit();
@@ -1698,9 +1705,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DoVerified(GetTickCount64());
         } else if (wp == 1) {
             DoAccept(GetTickCount64());
+        } else if (wp == 3 && !g_state.accepted) {
+            // Windows returned ERROR_ACCOUNT_LOCKED_OUT before evaluating this password. Do not run
+            // the verification animation or claim it was wrong; keep a stable hint until Esc.
+            g_state.submitting = false;
+            g_state.verified = false;
+            g_loginReadyTick = 0;
+            g_desktopReadyCandidate = 0;
+            g_state.error = false;
+            g_state.lockedOut = true;
+            g_state.password.clear();
+            g_state.powerMode = 0;
+            RevealCancel();
+            LogLine(L"verdict: account temporarily locked - press Esc for native logon");
+            PaintNow();
         } else if (!g_state.accepted) {
             g_state.submitting = false;
             g_state.verified = false;
+            g_state.lockedOut = false;
             g_loginReadyTick = 0;
             g_desktopReadyCandidate = 0;
             g_state.error = true;

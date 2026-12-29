@@ -111,6 +111,7 @@ const Row kRows[] = {
     {L"Enter password", L"パスワードを入力", L"Введите пароль", L"Passwort eingeben", L"Saisissez le mot de passe"},
     {L"Enter your password to unlock", L"パスワードを入力してロックを解除", L"Введите пароль для разблокировки", L"Passwort eingeben, um zu entsperren", L"Saisissez votre mot de passe pour déverrouiller"},
     {L"Wrong password, please try again", L"パスワードが違います。もう一度お試しください", L"Неверный пароль. Попробуйте ещё раз.", L"Falsches Passwort. Bitte erneut versuchen.", L"Mot de passe incorrect. Réessayez."},
+    {L"Please try again", L"もう一度お試しください", L"Попробуйте ещё раз", L"Bitte erneut versuchen", L"Veuillez réessayer"},
     {L"Shut down", L"シャットダウン", L"Выключить", L"Herunterfahren", L"Arrêter"},
     {L"Restart", L"再起動", L"Перезапуск", L"Neu starten", L"Redémarrer"},
     {L"Confirm shut down", L"シャットダウンを確認", L"Выключить?", L"Herunterfahren bestätigen", L"Confirmer l’arrêt"},

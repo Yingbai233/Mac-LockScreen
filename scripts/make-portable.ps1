@@ -1,4 +1,5 @@
-# Assemble the uncompressed portable folder from the built binaries and clean defaults.
+﻿# Assemble the uncompressed portable folder from the built binaries and clean base config.
+# Liquid-glass tuning lives in the executable defaults: never ship user/development INI files.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-portable.ps1 [-Force]
 # Output: dist\Mac-LockScreen-Portable\
 param(
@@ -22,7 +23,6 @@ $binaries = @('MacLockScreen.exe', 'MacLockScreenSetting.exe', 'MacLockScreenGua
 $runtime  = @('cp_probe\MacLockScreenCP.dll', 'cp_probe\probe.on')
 $scripts  = @('restore-native.bat', 'restore-native.ps1')
 $defaults = @('config.ini')
-$tuning   = @('LiquidGlass.ini', 'PopupGlass.ini')
 $defaultRoot = Join-Path $root 'packaging\defaults'
 foreach ($f in @($binaries + $runtime)) {
     if (-not (Test-Path -LiteralPath (Join-Path $root $f))) { throw "Missing build output: $f" }
@@ -33,30 +33,17 @@ foreach ($f in $scripts) {
 foreach ($f in $defaults) {
     if (-not (Test-Path -LiteralPath (Join-Path $defaultRoot $f))) { throw "Missing template: packaging\defaults\$f" }
 }
-foreach ($f in $tuning) {
-    if (-not (Test-Path -LiteralPath (Join-Path $defaultRoot (Join-Path 'data' $f)))) { throw "Missing template: packaging\defaults\data\$f" }
-}
-
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'cp_probe') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'scripts') -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'data') -Force | Out-Null
 foreach ($f in $binaries) { Copy-Item -LiteralPath (Join-Path $root $f) -Destination $OutputDirectory }
 foreach ($f in $runtime)  { Copy-Item -LiteralPath (Join-Path $root $f) -Destination (Join-Path $OutputDirectory 'cp_probe') }
 foreach ($f in $scripts)  { Copy-Item -LiteralPath (Join-Path $root (Join-Path 'scripts' $f)) -Destination (Join-Path $OutputDirectory 'scripts') }
 foreach ($f in $defaults) { Copy-Item -LiteralPath (Join-Path $defaultRoot $f) -Destination $OutputDirectory }
-foreach ($f in $tuning) {
-    $dest = Join-Path $OutputDirectory (Join-Path 'data' $f)
-    Copy-Item -LiteralPath (Join-Path $defaultRoot (Join-Path 'data' $f)) -Destination $dest -Force
-    (Get-Item -LiteralPath $dest -Force).Attributes = 'Archive'
-}
 Copy-Item -LiteralPath (Join-Path $root 'packaging\readme.md') -Destination (Join-Path $OutputDirectory 'readme.md')
 
-# Clean package only: no fonts, user settings, legacy install state, logs, cache or debug state.
+# Clean package only: no fonts, user settings, material INIs, legacy install state, logs, cache or debug state.
 # Do not add a build manifest or other build-info file to the distributable.
-foreach ($f in $tuning) {
-    (Get-Item -LiteralPath (Join-Path $OutputDirectory (Join-Path 'data' $f)) -Force).Attributes = 'Hidden'
-}
 
 $total = (Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File -Force | Measure-Object Length -Sum).Sum
 Write-Host ("Portable folder ready: {0} ({1:N1} MB, uncompressed)" -f $OutputDirectory, ($total / 1MB))

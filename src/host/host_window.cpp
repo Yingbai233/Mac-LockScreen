@@ -13,6 +13,10 @@
 #include <cstdio>
 #include <atomic>
 #include <thread>
+// Pure CPU glass kernels share the same persistent row scheduler as the settings renderer.
+// Only arithmetic on the caller's private float buffers runs on collaborators; all WIC/D2D
+// objects remain on this UI thread.  The optical formulas and their evaluation order stay intact.
+#include "../configui/glass_scheduler.inc"
 
 extern bool g_bootStatic;            // boot / first logon: show the native HD still, never start video or Scene
 extern ULONGLONG g_loginReadyTick;   // set once the real desktop is ready; the progress bar may finish only then
@@ -571,6 +575,11 @@ void LockWindow::ReloadBackground() {
     fieldRim.Reset();
     fieldGlassKey.clear();
     fieldGlassDark = false;
+    fieldArrowGlass.Reset();
+    fieldArrowRim.Reset();
+    fieldArrowGlassKey.clear();
+    fieldArrowGlassDark = false;
+    lastFieldArrowBake = 0;
     bgPath.clear();
     bgSnapshotPath.clear();
     bgSnapshotPending = false;
@@ -769,7 +778,7 @@ std::wstring LockWindow::Signature(ULONGLONG now) const {
     if (primary) {
         const LockState& S = g_state;
         int caret = 0;
-        if (!S.submitting && !S.accepted) caret = (int)((now / 530) & 1);
+        if (!S.submitting && !S.accepted && !S.lockedOut) caret = (int)((now / 530) & 1);
         unsigned errPhase = (S.error && now - S.errorTick < 720) ? (unsigned)(now - S.errorTick) : 0;
         unsigned accPhase = (S.accepted && now - S.acceptedTick < 300) ? (unsigned)(now - S.acceptedTick) : 0;
         unsigned inPhase = (S.shownTick && now - S.shownTick < LockState::kIntroMs) ? (unsigned)(now - S.shownTick) : 0;
@@ -897,10 +906,22 @@ static void DrawBackground(LockWindow* lw, ID2D1DeviceContext* dc) {
 //   4. composite: refracted background + milky white body + specular rim -> premultiplied BGRA
 namespace {
 
+// The field pill is only 204x31 logical pixels. Waking the persistent multi-core
+// pool for every tiny horizontal/vertical pass costs more than the arithmetic
+// itself, and competes with the live wallpaper decoder. Small surfaces stay on
+// the paint thread; larger clock/date surfaces keep using the shared pool.
+static thread_local bool tHostGlassSerial = false;
+template <class Fn>
+static inline void HostGlassItems(int total, int minTotal, Fn&& fn) {
+    if (tHostGlassSerial || total < minTotal) { fn(0, total); return; }
+    GlassParallelItems(total, minTotal, std::forward<Fn>(fn));
+}
+
 // Sliding-window box blur passes used by BlurField for the wide glass fields (O(1) per pixel).
 static void BoxBlurH(const float* src, float* dst, int w, int h, int r) {
     const float inv = 1.0f / (float)(2 * r + 1);
-    for (int y = 0; y < h; ++y) {
+    HostGlassItems(h, 8, [&](int yBegin, int yEnd) {
+    for (int y = yBegin; y < yEnd; ++y) {
         const float* s = src + (size_t)y * w;
         float* d = dst + (size_t)y * w;
         float sum = 0.0f;
@@ -915,10 +936,19 @@ static void BoxBlurH(const float* src, float* dst, int w, int h, int r) {
             d[x] = sum * inv;
         }
     }
+    });
 }
 static void BoxBlurV(const float* src, float* dst, int w, int h, int r) {
     const float inv = 1.0f / (float)(2 * r + 1);
-    for (int x = 0; x < w; ++x) {
+    // Columns are independent, but neighbouring columns share cache lines.  Work in small
+    // bands instead of handing single strided columns to different cores (false sharing
+    // otherwise erases most of the speed-up); each column still executes in its original order.
+    const int bandCols = 16;
+    const int bands = (w + bandCols - 1) / bandCols;
+    HostGlassItems(bands, 2, [&](int bandBegin, int bandEnd) {
+    for (int band = bandBegin; band < bandEnd; ++band) {
+        const int xEnd = (std::min)(w, (band + 1) * bandCols);
+        for (int x = band * bandCols; x < xEnd; ++x) {
         float sum = 0.0f;
         for (int i = -r; i <= r; ++i) sum += src[(size_t)(i < 0 ? 0 : (i >= h ? h - 1 : i)) * w + x];
         dst[x] = sum * inv;
@@ -930,7 +960,9 @@ static void BoxBlurV(const float* src, float* dst, int w, int h, int r) {
             sum += src[(size_t)add * w + x] - src[(size_t)sub * w + x];
             dst[(size_t)y * w + x] = sum * inv;
         }
+        }
     }
+    });
 }
 
 void BlurField(std::vector<float>& v, int rw, int rh, float sigma) {
@@ -967,7 +999,8 @@ void BlurField(std::vector<float>& v, int rw, int rh, float sigma) {
     }
     for (auto& w : k) w /= sum;
     std::vector<float> tmp((size_t)rw * rh);
-    for (int y = 0; y < rh; ++y) {
+    HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+    for (int y = yBegin; y < yEnd; ++y) {
         for (int x = 0; x < rw; ++x) {
             float acc = 0.0f;
             int xlo = x - radius < 0 ? 0 : x - radius, xhi = x + radius >= rw ? rw - 1 : x + radius;
@@ -975,7 +1008,9 @@ void BlurField(std::vector<float>& v, int rw, int rh, float sigma) {
             tmp[(size_t)y * rw + x] = acc;
         }
     }
-    for (int y = 0; y < rh; ++y) {
+    });
+    HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+    for (int y = yBegin; y < yEnd; ++y) {
         for (int x = 0; x < rw; ++x) {
             float acc = 0.0f;
             int ylo = y - radius < 0 ? 0 : y - radius, yhi = y + radius >= rh ? rh - 1 : y + radius;
@@ -983,6 +1018,7 @@ void BlurField(std::vector<float>& v, int rw, int rh, float sigma) {
             v[(size_t)y * rw + x] = acc;
         }
     }
+    });
 }
 
 void ReadWicBgra(IWICBitmap* bmp, int rw, int rh, std::vector<BYTE>& out, UINT* strideOut) {
@@ -1016,14 +1052,17 @@ bool LockWindow::BuildClockGlass(const std::wstring& tm) {
     // With a video wallpaper the glass must follow the moving picture: rebuild the refracted
     // bitmap on every paint instead of caching it until the clock text changes.
     if (!tGlPrefetch) {
-    if (!video && !scene && clockGlass && key == clockGlassKey) return true;
-    // Dynamic wallpaper: re-baking the optics for every decoded frame costs tens of ms and made
-    // typing lag. Reuse the last bake for a short while (~12 Hz) and never re-bake right after a
-    // keystroke, so the dots / caret appear instantly.
-    {
+    const bool sameKey = clockGlass && key == clockGlassKey;
+    if (!video && !scene && sameKey) return true;
+    if ((video || scene) && clockGlass) {
+        // Live wallpaper: keep every completed glass bitmap on screen during active input.
+        // Once typing pauses, refresh at most one surface per timer tick (see lastGlassBakeAny),
+        // and give each surface its own cadence so the first one cannot starve the others.
         const ULONGLONG tNow = GetTickCount64();
-        if ((video || scene) && clockGlass && key == clockGlassKey &&
-            (tNow - lastClockBake < (ULONGLONG)g_cfg.glass_refresh_ms || tNow - lastInputTick < 260)) return true;
+        if (tNow - lastInputTick < 260) return true;
+        if (lastGlassBakeAny && tNow - lastGlassBakeAny < 12) return true;
+        const ULONGLONG cadence = (std::max)((ULONGLONG)g_cfg.glass_refresh_ms, (ULONGLONG)50);
+        if (sameKey && tNow - lastClockBake < cadence) return true;
     }
     }
 
@@ -1139,6 +1178,11 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                                   Microsoft::WRL::ComPtr<ID2D1Bitmap1>& outGlass,
                                   Microsoft::WRL::ComPtr<ID2D1Bitmap1>& outRim, float darkThresh, bool* outDarkGlass, bool field, const std::vector<float>* cutMask) {
     if (!g_wic.f || !gv.dc || rw < 8 || rh < 8 || mask.size() < (size_t)rw * rh) return false;
+    struct GlassJobScope {
+        bool previous;
+        explicit GlassJobScope(bool serial) : previous(tHostGlassSerial) { tHostGlassSerial = serial; }
+        ~GlassJobScope() { tHostGlassSerial = previous; }
+    } glassJobScope((long long)rw * rh < 16384);
     // The password pill carries its own material (fg_*); the clock / date glass use the glass_* set.
     const int f_blur = field ? g_cfg.fg_blur : g_cfg.glass_blur;
     const int f_refract = field ? g_cfg.fg_refract : g_cfg.glass_refract;
@@ -1179,7 +1223,8 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
             if (FAILED(src->CopyPixels(&wrt, bs, (UINT)bp.size(), bp.data()))) return false;
             float dimK = 1.0f - g_cfg.dim / 100.0f;
             if (dimK < 0) dimK = 0;
-            for (int y = 0; y < rh; ++y)
+            HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y)
                 for (int x = 0; x < rw; ++x) {
                     const BYTE* q = &bp[((size_t)y * rw + x) * 4];
                     size_t o = ((size_t)y * rw + x) * 3;
@@ -1187,6 +1232,7 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                     bg[o + 1] = q[1] / 255.0f * dimK;
                     bg[o + 2] = q[0] / 255.0f * dimK;
                 }
+            });
             return true;
         };
         bool filled = false;
@@ -1200,12 +1246,14 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
             if (got && reg.size() >= (size_t)rw * rh * 4) {
                 float dimK = 1.0f - g_cfg.dim / 100.0f;
                 if (dimK < 0) dimK = 0;
-                for (size_t i = 0; i < (size_t)rw * rh; ++i) {
-                    const BYTE* q = &reg[i * 4];
-                    bg[i * 3 + 0] = q[2] / 255.0f * dimK;
-                    bg[i * 3 + 1] = q[1] / 255.0f * dimK;
-                    bg[i * 3 + 2] = q[0] / 255.0f * dimK;
-                }
+                HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+                    for (size_t i = (size_t)yBegin * rw; i < (size_t)yEnd * rw; ++i) {
+                        const BYTE* q = &reg[i * 4];
+                        bg[i * 3 + 0] = q[2] / 255.0f * dimK;
+                        bg[i * 3 + 1] = q[1] / 255.0f * dimK;
+                        bg[i * 3 + 2] = q[0] / 255.0f * dimK;
+                    }
+                });
                 filled = true;
             }
         }
@@ -1358,10 +1406,7 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
             const double kInf = 1e12;
             std::vector<double> g2((size_t)n, 0.0);
             for (int i = 0; i < n; ++i) g2[i] = mask[i] > 0.5f ? kInf : 0.0;
-            const int kLen = rw > rh ? rw : rh;
-            std::vector<double> f((size_t)kLen), dd((size_t)kLen), z((size_t)kLen + 1);
-            std::vector<int> vv((size_t)kLen);
-            auto dt1d = [&](const double* src, int len, double* dst) {
+            auto dt1d = [&](const double* src, int len, double* dst, std::vector<int>& vv, std::vector<double>& z) {
                 int k = 0;
                 vv[0] = 0; z[0] = -kInf; z[1] = kInf;
                 for (int q = 1; q < len; ++q) {
@@ -1381,35 +1426,60 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                     dst[q] = e * e + src[vv[k]];
                 }
             };
-            for (int x = 0; x < rw; ++x) {
-                for (int y = 0; y < rh; ++y) f[y] = g2[(size_t)y * rw + x];
-                dt1d(f.data(), rh, dd.data());
-                for (int y = 0; y < rh; ++y) g2[(size_t)y * rw + x] = dd[y];
-            }
-            for (int y = 0; y < rh; ++y) {
-                double* row = &g2[(size_t)y * rw];
-                dt1d(row, rw, dd.data());
-                for (int x = 0; x < rw; ++x) gdist[(size_t)y * rw + x] = (float)sqrt((double)dd[x]);
-            }
+            // Separable EDT: columns are independent, then rows.  Scratch is task-local and
+            // column work is banded for the same cache-line reason as BoxBlurV.
+            const int bandCols = 16;
+            const int bands = (rw + bandCols - 1) / bandCols;
+            HostGlassItems(bands, 2, [&](int bandBegin, int bandEnd) {
+                std::vector<double> f((size_t)rh), dd((size_t)rh), z((size_t)rh + 1);
+                std::vector<int> vv((size_t)rh);
+                for (int band = bandBegin; band < bandEnd; ++band) {
+                    const int xEnd = (std::min)(rw, (band + 1) * bandCols);
+                    for (int x = band * bandCols; x < xEnd; ++x) {
+                        for (int y = 0; y < rh; ++y) f[(size_t)y] = g2[(size_t)y * rw + x];
+                        dt1d(f.data(), rh, dd.data(), vv, z);
+                        for (int y = 0; y < rh; ++y) g2[(size_t)y * rw + x] = dd[(size_t)y];
+                    }
+                }
+            });
+            HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+                std::vector<double> dd((size_t)rw), z((size_t)rw + 1);
+                std::vector<int> vv((size_t)rw);
+                for (int y = yBegin; y < yEnd; ++y) {
+                    double* row = &g2[(size_t)y * rw];
+                    dt1d(row, rw, dd.data(), vv, z);
+                    for (int x = 0; x < rw; ++x) gdist[(size_t)y * rw + x] = (float)sqrt((double)dd[(size_t)x]);
+                }
+            });
         }
-        for (int i = 0; i < n; ++i) gdist[i] = (mask[i] > 0.5f ? gdist[i] : 0.0f) - 0.5f;
+        HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y)
+                for (int x = 0; x < rw; ++x) {
+                    size_t i = (size_t)y * rw + x;
+                    gdist[i] = (mask[i] > 0.5f ? gdist[i] : 0.0f) - 0.5f;
+                }
+        });
         // light [1 2 1] smoothing so the profile has no 1px banding
         std::vector<float> tmp((size_t)n);
         for (int pass = 0; pass < 2; ++pass) {
-            for (int y = 0; y < rh; ++y)
+            HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y)
                 for (int x = 0; x < rw; ++x) {
                     float a = gdist[(size_t)y * rw + (x > 0 ? x - 1 : 0)];
                     float b = gdist[(size_t)y * rw + x];
                     float c = gdist[(size_t)y * rw + (x < rw - 1 ? x + 1 : rw - 1)];
                     tmp[(size_t)y * rw + x] = 0.25f * a + 0.5f * b + 0.25f * c;
                 }
-            for (int y = 0; y < rh; ++y)
+            });
+            HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y)
                 for (int x = 0; x < rw; ++x) {
                     float a = tmp[(size_t)(y > 0 ? y - 1 : 0) * rw + x];
                     float b = tmp[(size_t)y * rw + x];
                     float c = tmp[(size_t)(y < rh - 1 ? y + 1 : rh - 1) * rw + x];
                     gdist[(size_t)y * rw + x] = 0.25f * a + 0.5f * b + 0.25f * c;
                 }
+            });
         }
     // Local stroke half-width: maximum of the distance field in a window (separable max filter).
         // Used below to fade the glass ring out before it reaches the stroke centre line, so the
@@ -1418,38 +1488,46 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
         {
             const int R = (int)ceilf((float)f_edge * s * scaleK * 1.2f) + 2;
             std::vector<float> hmax((size_t)n, 0.0f);
-            for (int y = 0; y < rh; ++y)
+            HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y)
                 for (int x = 0; x < rw; ++x) {
                     int xa = x - R < 0 ? 0 : x - R, xb = x + R > rw - 1 ? rw - 1 : x + R;
                     float mx = 0.0f;
                     for (int k = xa; k <= xb; ++k) { float vv = gdist[(size_t)y * rw + k]; if (vv > mx) mx = vv; }
                     hmax[(size_t)y * rw + x] = mx;
                 }
+            });
             wloc.assign((size_t)n, 0.0f);
-            for (int y = 0; y < rh; ++y)
+            HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y)
                 for (int x = 0; x < rw; ++x) {
                     int ya = y - R < 0 ? 0 : y - R, yb = y + R > rh - 1 ? rh - 1 : y + R;
                     float mx = 0.0f;
                     for (int k = ya; k <= yb; ++k) { float vv = hmax[(size_t)k * rw + x]; if (vv > mx) mx = vv; }
                     wloc[(size_t)y * rw + x] = mx;
                 }
+            });
             // heavy Gaussian smoothing of the local half-width: the raw max-filter is plateau-like
             // (piecewise constant) and its creases were what made the ring look faceted.
             for (int pass = 0; pass < 2; ++pass) {
-                for (int y = 0; y < rh; ++y)
+                HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+                for (int y = yBegin; y < yEnd; ++y)
                     for (int x = 0; x < rw; ++x) {
                         float a = wloc[(size_t)y * rw + (x > 0 ? x - 1 : 0)];
                         float b = wloc[(size_t)y * rw + x];
                         float c = wloc[(size_t)y * rw + (x < rw - 1 ? x + 1 : rw - 1)];
                         tmp[(size_t)y * rw + x] = 0.25f * a + 0.5f * b + 0.25f * c;
                     }
-                for (int y = 0; y < rh; ++y)
+                });
+                HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+                for (int y = yBegin; y < yEnd; ++y)
                     for (int x = 0; x < rw; ++x) {
                         float a = tmp[(size_t)(y > 0 ? y - 1 : 0) * rw + x];
                         float b = tmp[(size_t)y * rw + x];
                         float c = tmp[(size_t)(y < rh - 1 ? y + 1 : rh - 1) * rw + x];
                         wloc[(size_t)y * rw + x] = 0.25f * a + 0.5f * b + 0.25f * c;
                     }
+                });
             }
             BlurField(wloc, rw, rh, 2.2f);
         }
@@ -1691,7 +1769,10 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
         darkK = 1.0f - darkDk * (1.0f - darkK);
         darkLiftB = liftB * darkDk;
     }
-    for (int y = 0; y < rh; ++y) {
+    // Every output row owns a disjoint slice of `out`; the blurred wallpaper and glyph fields are
+    // read-only here.  Keep the complete optical calculation per pixel in this same worker body.
+    HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+    for (int y = yBegin; y < yEnd; ++y) {
         const float topRow = Clamp01(0.28f - (((float)y / (float)rh) - 0.5f) * 1.15f) * topK;
         const float v = ((float)y - rh * 0.5f) / glareScale;
         for (int x = 0; x < rw; ++x) {
@@ -1906,11 +1987,15 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
             q[3] = (BYTE)(m * 255.0f + 0.5f);
         }
     }
+    });
 
     // Punch the cut-outs (submit ring + arrow) straight out of the baked glass: those pixels become
     // fully transparent, so whatever is drawn underneath (the real wallpaper) shows through.
     if (cutMask && cutMask->size() >= (size_t)rw * rh) {
-        for (size_t i = 0; i < (size_t)rw * rh; ++i) {
+        HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+        for (int y = yBegin; y < yEnd; ++y)
+        for (int x = 0; x < rw; ++x) {
+            size_t i = (size_t)y * rw + x;
             float k = 1.0f - Clamp01((*cutMask)[i]);
             if (k >= 0.999f) continue;
             BYTE* q = &out[i * 4];
@@ -1919,6 +2004,7 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
             q[2] = (BYTE)(q[2] * k + 0.5f);
             q[3] = (BYTE)(q[3] * k + 0.5f);
         }
+        });
     }
 
     // Upload straight from the BGRA buffer: going through a WIC bitmap + CreateBitmapFromWicBitmap
@@ -1944,7 +2030,8 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
         // (box-averaged to 1x = analytic-style coverage AA for a sub-pixel line).
         int ow = rw, oh = rh;
         std::vector<float> alphaL((size_t)ow * oh, 0.0f);
-        for (int y = 0; y < oh; ++y) {
+        HostGlassItems(oh, 8, [&](int yBegin, int yEnd) {
+        for (int y = yBegin; y < yEnd; ++y) {
             for (int x = 0; x < ow; ++x) {
                 size_t i = (size_t)y * rw + x;
                 int xl = x > 0 ? x - 1 : 0, xr = x < rw - 1 ? x + 1 : rw - 1;
@@ -1965,6 +2052,7 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                 alphaL[i] = Clamp01(a);
             }
         }
+        });
         Microsoft::WRL::ComPtr<IWICBitmap> wrim;
         if (SUCCEEDED(g_wic.f->CreateBitmap((UINT)ow, (UINT)oh, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wrim)) && wrim) {
             Microsoft::WRL::ComPtr<IWICBitmapLock> lk2;
@@ -1975,7 +2063,8 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                 lk2->GetStride(&st2);
                 lk2->GetDataPointer(&cb2, &p2);
                 if (p2) {
-                    for (int yy = 0; yy < oh; ++yy) {
+                    HostGlassItems(oh, 8, [&](int yyBegin, int yyEnd) {
+                    for (int yy = yyBegin; yy < yyEnd; ++yy) {
                         BYTE* row = p2 + (size_t)yy * st2;
                         for (int xx = 0; xx < ow; ++xx) {
                             float a = alphaL[(size_t)yy * ow + xx];
@@ -1986,6 +2075,7 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
                             q[3] = (BYTE)(a * 255.0f + 0.5f);
                         }
                     }
+                    });
                 }
             }
             lk2.Reset();   // must release the WIC lock first, CreateBitmapFromWicBitmap fails on a locked bitmap
@@ -2001,30 +2091,49 @@ bool LockWindow::BakeGlassSurface(const std::vector<float>& mask, int x0, int y0
 // Liquid-Glass password field: the same optics as the clock glass, but the alpha mask is the rounded
 // pill of the input field instead of glyphs. Re-baked every paint for dynamic wallpapers, cached for
 // still ones (key covers size / glass knobs / theme / dim).
-bool LockWindow::BuildFieldGlass(bool showArrow) {
+bool LockWindow::BuildFieldGlass(bool showArrow, float shakeDx) {
     if (!g_wic.f || !gv.dc) return false;
     // Polarity: auto_invert on -> AUTO (prefer dark glass, light only when dark would be unreadable);
     // otherwise the explicit theme_field (1 = dark, 0 = light). Part of the cache key.
     const int fieldPol = g_cfg.auto_invert ? 0 : (g_cfg.theme_field == 1 ? 1 : 2);
     wchar_t kb[320];
-    swprintf_s(kb, L"|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+    swprintf_s(kb, L"|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
                w, h, (int)(s * 100.0f + 0.5f),
                g_cfg.fg_blur, g_cfg.fg_refract, g_cfg.fg_bend, g_cfg.fg_dispersion, g_cfg.fg_height,
                g_cfg.fg_rim, g_cfg.fg_tint, g_cfg.fg_tint_dark, g_cfg.fg_lift, g_cfg.fg_bias, g_cfg.fg_dark,
                g_cfg.fg_rim_light, g_cfg.fg_rim_base, g_cfg.fg_rim_spec, g_cfg.fg_rim_dark,
-               g_cfg.fg_glare, g_cfg.fg_top, fieldPol, g_cfg.dim, showArrow ? 1 : 0,
+               g_cfg.fg_glare, g_cfg.fg_top, fieldPol, g_cfg.dim,
                g_cfg.fgd_dim, g_cfg.fgd_rim, g_cfg.fgd_rim_soft, g_cfg.fgd_rim_sat, g_cfg.fg_edge);
-    std::wstring key = g_cfg.bg_mode + kb;
-    if (!video && !scene && fieldGlass && key == fieldGlassKey) return true;
-    {
-        const ULONGLONG tNow = GetTickCount64();
-        if ((video || scene) && fieldGlass && key == fieldGlassKey &&
-            (tNow - lastFieldBake < (ULONGLONG)g_cfg.glass_refresh_ms || tNow - lastInputTick < 260)) return true;
+    const int shakeOffset = (int)lroundf(shakeDx);
+    std::wstring key = g_cfg.bg_mode + kb + L"|dx" + std::to_wstring(shakeOffset);
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1>& dstGlass = showArrow ? fieldArrowGlass : fieldGlass;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1>& dstRim = showArrow ? fieldArrowRim : fieldRim;
+    std::wstring& dstKey = showArrow ? fieldArrowGlassKey : fieldGlassKey;
+    bool& dstDark = showArrow ? fieldArrowGlassDark : fieldGlassDark;
+    ULONGLONG& dstLastBake = showArrow ? lastFieldArrowBake : lastFieldBake;
+    const ULONGLONG tNow = GetTickCount64();
+    const bool sameKey = dstGlass && key == dstKey;
+    if (!video && !scene && sameKey) return true;
+    if ((video || scene) && sameKey) {
+        // One clock date, one field bake and its occasional arrow warm-up all share the same
+        // serialised ticket window. Never let two of them run back-to-back in one paint tick.
+        if ((!g_state.error && tNow - lastInputTick < 260) ||
+            (lastGlassBakeAny && tNow - lastGlassBakeAny < 12)) return true;
+        const ULONGLONG ownCadence = (std::max)((ULONGLONG)g_cfg.glass_refresh_ms,
+                                                showArrow ? (ULONGLONG)400 : (ULONGLONG)33);
+        if (tNow - dstLastBake < ownCadence) {
+            if (!showArrow && shakeOffset == 0) {
+                const bool needArrow = !fieldArrowGlass || fieldArrowGlassKey != key ||
+                                       tNow - lastFieldArrowBake >= 400;
+                if (needArrow) BuildFieldGlass(true);
+            }
+            return true;
+        }
     }
 
     float fw = 204.0f * s, fh = 31.0f * s;
     int rw = (int)ceilf(fw), rh = (int)ceilf(fh);
-    int x0 = (int)floorf(w * 0.5f - rw * 0.5f);
+    int x0 = (int)floorf(w * 0.5f - rw * 0.5f) + shakeOffset;
     int y0 = (int)floorf(h * 0.895f - rh * 0.5f);
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -2096,13 +2205,19 @@ bool LockWindow::BuildFieldGlass(bool showArrow) {
     if (!BakeGlassSurface(mask, x0, y0, rw, rh, 1.0f, (float)rh * 0.9f, nullptr, 0.0f, glassOut, rimOut,
                           fieldPol == 0 ? -3.0f : (fieldPol == 1 ? -1.0f : 999.0f), &fd, true,
                           cut.empty() ? nullptr : &cut)) return false;   // explicit colour mode for the field
-    fieldGlassDark = fd;
-    fieldGlass = glassOut;
-    fieldRim = rimOut;
-    fieldGlassKey = key;
+    dstDark = fd;
+    dstGlass = glassOut;
+    dstRim = rimOut;
+    dstKey = key;
     fieldGlassRect = D2D1::RectF((float)x0, (float)y0, (float)(x0 + rw), (float)(y0 + rh));
-    lastFieldBake = GetTickCount64();
-    lastGlassBakeAny = lastFieldBake;
+    dstLastBake = GetTickCount64();
+    lastGlassBakeAny = dstLastBake;
+    if (!showArrow && !video && !scene && shakeOffset == 0 &&
+        (!fieldArrowGlass || fieldArrowGlassKey != key)) {
+        // Still images never need a second refresh: warm the submit-arrow cut-out once, right
+        // after the normal pill. Live wallpapers warm theirs on a later, staggered cache hit.
+        BuildFieldGlass(true);
+    }
     return true;
 }
 
@@ -2119,10 +2234,12 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
     std::wstring key = date + kb;
     key += L"|" + std::to_wstring(g_cfg.date_blur) + L"|" + std::to_wstring(g_cfg.date_white_mask);
     if (!video && !scene && dateGlass && key == dateGlassKey) return true;
-    {
+    if ((video || scene) && dateGlass) {
         const ULONGLONG tNow = GetTickCount64();
-        if ((video || scene) && dateGlass && key == dateGlassKey &&
-            (tNow - lastDateBake < (ULONGLONG)g_cfg.glass_refresh_ms || tNow - lastInputTick < 260)) return true;
+        if (tNow - lastInputTick < 260) return true;
+        if (lastGlassBakeAny && tNow - lastGlassBakeAny < 12) return true;
+        const ULONGLONG cadence = (std::max)((ULONGLONG)g_cfg.glass_refresh_ms, (ULONGLONG)67);
+        if (key == dateGlassKey && tNow - lastDateBake < cadence) return true;
     }
 
     float cs = s * (float)g_cfg.clock_scale;
@@ -2193,7 +2310,8 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
             if (FAILED(src->CopyPixels(&wrt, bs, (UINT)bp.size(), bp.data()))) return false;
             float dimK = 1.0f - g_cfg.dim / 100.0f;
             if (dimK < 0) dimK = 0;
-            for (int y = 0; y < rh; ++y)
+            HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y)
                 for (int x = 0; x < rw; ++x) {
                     const BYTE* q = &bp[((size_t)y * rw + x) * 4];
                     size_t o = ((size_t)y * rw + x) * 3;
@@ -2201,6 +2319,7 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
                     bg[o + 1] = q[1] / 255.0f * dimK;
                     bg[o + 2] = q[0] / 255.0f * dimK;
                 }
+            });
             return true;
         };
         bool filled = false;
@@ -2211,12 +2330,14 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
             if (got && reg.size() >= (size_t)rw * rh * 4) {
                 float dimK = 1.0f - g_cfg.dim / 100.0f;
                 if (dimK < 0) dimK = 0;
-                for (size_t i = 0; i < (size_t)rw * rh; ++i) {
-                    const BYTE* q = &reg[i * 4];
-                    bg[i * 3 + 0] = q[2] / 255.0f * dimK;
-                    bg[i * 3 + 1] = q[1] / 255.0f * dimK;
-                    bg[i * 3 + 2] = q[0] / 255.0f * dimK;
-                }
+                HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+                    for (size_t i = (size_t)yBegin * rw; i < (size_t)yEnd * rw; ++i) {
+                        const BYTE* q = &reg[i * 4];
+                        bg[i * 3 + 0] = q[2] / 255.0f * dimK;
+                        bg[i * 3 + 1] = q[1] / 255.0f * dimK;
+                        bg[i * 3 + 2] = q[0] / 255.0f * dimK;
+                    }
+                });
                 filled = true;
             }
         }
@@ -2264,7 +2385,8 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
         darkK = 1.0f - darkDk * (1.0f - darkK);
         darkLiftB = liftB * darkDk;
     }
-    for (int y = 0; y < rh; ++y) {
+    HostGlassItems(rh, 8, [&](int yBegin, int yEnd) {
+    for (int y = yBegin; y < yEnd; ++y) {
         const float topRow = Clamp01(0.28f - (((float)y / (float)rh) - 0.5f) * 1.15f) * topK;
         const float v = ((float)y - rh * 0.5f) / fontSize;
         for (int x = 0; x < rw; ++x) {
@@ -2315,6 +2437,7 @@ bool LockWindow::BuildDateGlass(const std::wstring& date) {
             q[3] = (BYTE)(m * 255.0f + 0.5f);
         }
     }
+    });
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> baked;
     {
         D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
@@ -2443,10 +2566,17 @@ static void DrawLogin(LockWindow* lw, ID2D1DeviceContext* dc, ULONGLONG now) {
     }
     size_t n = S.password.size();
     bool showSubmit = n > 0 && !S.accepted && (!S.submitting || verT > 0.0f);
-    bool fieldGlassOk = g_cfg.clock_glass && lw->BuildFieldGlass(showSubmit);
+    float errT = (float)(now - S.errorTick) / 1000.0f;
+    float shake = 0.0f;
+    if (S.error && errT < 0.55f) shake = 10.0f * s * sinf(errT * 42.0f) * (1.0f - errT / 0.55f);
+    // Snap the whole pill (glass, rim, dots and hit target) to the same whole-pixel offset.  The
+    // glass must be re-baked there: merely translating the old bitmap would move the wallpaper
+    // pixels baked inside it too, so they would not match the live background under the shake.
+    const float fieldDx = roundf(shake);
+    bool fieldGlassOk = g_cfg.clock_glass && lw->BuildFieldGlass(showSubmit, fieldDx);
     // Same ink polarity as the field contents: white ink on the dark glass, dark ink on light glass.
     bool inkDark = lw->darkInk;
-    if (fieldGlassOk) inkDark = !lw->fieldGlassDark;
+    if (fieldGlassOk) inkDark = !(showSubmit ? lw->fieldArrowGlassDark : lw->fieldGlassDark);
 
     // ---- avatar / user name ----------------------------------------------------------------
     float avatarD = 60.0f * s;
@@ -2509,10 +2639,7 @@ static void DrawLogin(LockWindow* lw, ID2D1DeviceContext* dc, ULONGLONG now) {
         lp.opacity = 1.0f - verT;
         dc->PushLayer(lp, nullptr);
     }
-    float errT = (float)(now - S.errorTick) / 1000.0f;
-    float shake = 0.0f;
-    if (S.error && errT < 0.55f) shake = 10.0f * s * sinf(errT * 42.0f) * (1.0f - errT / 0.55f);
-    float fcx = cx + shake;
+    float fcx = cx + fieldDx;
     D2D1_RECT_F fr = D2D1::RectF(fcx - fw / 2, fcy - fh / 2, fcx + fw / 2, fcy + fh / 2);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(fr, fh / 2, fh / 2);
 
@@ -2520,10 +2647,11 @@ static void DrawLogin(LockWindow* lw, ID2D1DeviceContext* dc, ULONGLONG now) {
     // wallpaper, tint, top light, optional rim) with the rounded pill itself as the alpha mask.
     if (fieldGlassOk) {
         D2D1_RECT_F dr = lw->fieldGlassRect;
-        if (shake != 0.0f) { dr.left += shake; dr.right += shake; }
-        dc->DrawBitmap(lw->fieldGlass.Get(), dr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        if (lw->fieldRim)
-            dc->DrawBitmap(lw->fieldRim.Get(), dr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        ID2D1Bitmap1* fieldBmp = showSubmit ? lw->fieldArrowGlass.Get() : lw->fieldGlass.Get();
+        ID2D1Bitmap1* fieldRimBmp = showSubmit ? lw->fieldArrowRim.Get() : lw->fieldRim.Get();
+        dc->DrawBitmap(fieldBmp, dr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        if (fieldRimBmp)
+            dc->DrawBitmap(fieldRimBmp, dr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
         // fallback: the old frosted-glass field (strongly blurred wallpaper clipped to the pill)
         Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> fieldGeo;
@@ -2552,9 +2680,15 @@ static void DrawLogin(LockWindow* lw, ID2D1DeviceContext* dc, ULONGLONG now) {
     }
 
     float dotR = 2.7f * s, gap = 11.0f * s;
-    float dotsW = n > 0 ? (float)(n - 1) * gap : 0.0f;
+    // Secure fields keep a fixed-size viewport instead of growing through the submit button.
+    // Once full, the oldest dot leaves on the left for every new character; the most recent
+    // 13 dots stay anchored, so the caret remains inside the editable region at any length.
+    const size_t visibleCap = 13;
+    const size_t firstDot = n > visibleCap ? n - visibleCap : 0;
+    const size_t visibleDots = n - firstDot;
+    float dotsW = visibleDots > 0 ? (float)(visibleDots - 1) * gap : 0.0f;
     float padL = 20.0f * s;                    // inner left padding of the field
-    float x0 = fr.left + padL + dotR;          // first dot's centre: dots grow from the left
+    float x0 = fr.left + padL + dotR;          // first visible dot's centre
     bool caretOn = !S.accepted && (!S.submitting || verT > 0.0f) && ((now / 530) & 1);
     if (n == 0) {
         // empty field: blinking caret at the very left, placeholder sits right behind it
@@ -2572,7 +2706,12 @@ static void DrawLogin(LockWindow* lw, ID2D1DeviceContext* dc, ULONGLONG now) {
         }
     } else {
         lw->white->SetColor(Ink(inkDark, (S.submitting && verT <= 0.0f) ? 0.50f : 0.96f));
-        for (size_t i = 0; i < n; ++i) dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0 + i * gap, fcy), dotR, dotR), lw->white.Get());
+        const D2D1_RECT_F dotClip = D2D1::RectF(fr.left + padL - dotR, fr.top,
+                                               fr.right - fh + 2.0f * s, fr.bottom);
+        dc->PushAxisAlignedClip(dotClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        for (size_t i = firstDot; i < n; ++i) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x0 + (float)(i - firstDot) * gap, fcy), dotR, dotR), lw->white.Get());
+        }
         if (caretOn) {
             // the caret sits right AFTER the last dot (previously it was pinned just right of the
             // field centre, so with 2+ characters it ended up inside the row of dots)
@@ -2580,6 +2719,7 @@ static void DrawLogin(LockWindow* lw, ID2D1DeviceContext* dc, ULONGLONG now) {
             lw->white->SetColor(Ink(inkDark, 0.85f));
             dc->FillRectangle(D2D1::RectF(cxp, fcy - 9.5f * s, cxp + 1.7f * s, fcy + 9.5f * s), lw->white.Get());
         }
+        dc->PopAxisAlignedClip();
     }
 
     // ---- submit button ---------------------------------------------------------------------
@@ -2597,10 +2737,16 @@ static void DrawLogin(LockWindow* lw, ID2D1DeviceContext* dc, ULONGLONG now) {
     if (lw->fmtHint) {
         std::wstring hint;
         ID2D1Brush* brush = nullptr;
-        if (S.error && now - S.errorTick < 3500) {
-            hint = (g_cfg.wrong_text.empty() || g_cfg.wrong_text == L"密码错误，请重试")
-                ? I18nText(g_lang, L"密码错误，请重试", L"Wrong password, please try again") : g_cfg.wrong_text;
-            brush = lw->accent.Get();
+        if (S.lockedOut) {
+            hint = I18nText(g_lang, L"已锁定，请按 ESC 返回原版锁屏登录", L"Account locked. Press ESC to return to the original lock screen");
+            lw->white->SetColor(Ink(inkDark, 0.78f));
+            brush = lw->white.Get();
+        } else if (S.error && now - S.errorTick < 3500) {
+            hint = (g_cfg.wrong_text.empty() || g_cfg.wrong_text == L"密码错误，请重试" || g_cfg.wrong_text == L"请重试")
+                ? I18nText(g_lang, L"请重试", L"Please try again") : g_cfg.wrong_text;
+            // Keep the error hint in the same neutral ink family as the idle hint, not the red accent.
+            lw->white->SetColor(Ink(inkDark, 0.78f));
+            brush = lw->white.Get();
         } else {
             hint = I18nText(g_lang, L"输入密码以解锁", L"Enter your password to unlock");
             // same ink polarity as the field contents (white on the dark glass, dark ink on light glass);

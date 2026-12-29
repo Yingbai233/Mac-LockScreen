@@ -16,6 +16,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <wincodec.h>
+#include <emmintrin.h>
 #include <wrl.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
@@ -322,12 +323,14 @@ struct SceneBg::Impl {
     std::mutex qmu;
     std::condition_variable qcv;
     std::deque<std::string> q;   // base64 JPEG payloads (the part after "base64,")
+    std::deque<int> rawq;        // shared-buffer frames waiting for RGBA -> BGRA on the worker
     std::atomic<bool> stop{false};
     std::atomic<unsigned long long> msgCount{0};
     std::atomic<unsigned long long> decoded{0};
     ComPtr<IWICImagingFactory> wic;
     std::atomic<unsigned long long> lastDiagLog{0};
     std::atomic<unsigned long long> lastLog{0};
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static void Worker(Impl* im);
     std::thread ui;
     DWORD uiTid = 0;
@@ -336,6 +339,29 @@ struct SceneBg::Impl {
 };
 
 namespace {
+
+// Canvas ImageData is RGBA; D2D expects premultiplied BGRA with an opaque alpha channel. Do the
+// channel exchange and the alpha fill in one streaming pass over the shared buffer. SSE2 processes
+// four pixels without changing any of the original scalar formula's bits.
+static void ConvertRgbaToOpaqueBgra(const BYTE* src, BYTE* dst, size_t pixels) {
+    const __m128i keepGA = _mm_set1_epi32((int)0xFF00FF00u);
+    const __m128i redBlue = _mm_set1_epi32(0x00FF00FF);
+    const __m128i opaque = _mm_set1_epi32((int)0xFF000000u);
+    size_t i = 0;
+    for (; i + 4 <= pixels; i += 4) {
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 4));
+        __m128i rb = _mm_and_si128(v, redBlue);
+        __m128i swapped = _mm_or_si128(_mm_slli_epi32(rb, 16), _mm_srli_epi32(rb, 16));
+        __m128i out = _mm_or_si128(opaque, _mm_or_si128(_mm_and_si128(v, keepGA), swapped));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 4), out);
+    }
+    for (; i < pixels; ++i) {
+        DWORD v;
+        memcpy(&v, src + i * 4, sizeof(v));
+        v = (v & 0xFF00FF00u) | ((v & 0x000000FFu) << 16) | ((v >> 16) & 0x000000FFu) | 0xFF000000u;
+        memcpy(dst + i * 4, &v, sizeof(v));
+    }
+}
 
 // base64 payload -> JPEG bytes -> WIC decode+scale -> PBGRA outW*outH*4
 bool DecodeFrame(IWICImagingFactory* fac, const std::string& b64, int outW, int outH, std::vector<BYTE>& dst) {
@@ -374,15 +400,49 @@ void SceneBg::Impl::Worker(SceneBg::Impl* im) {
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&im->wic));
     if (FAILED(hr)) LogLine(L"scene: WIC factory failed hr=0x%08lX", (unsigned long)hr);
     std::vector<BYTE> dst;
+    std::vector<BYTE> raw;
     bool loggedFirst = false;
     while (!im->stop) {
         std::string payload;
+        int rawIdx = -1;
         {
             std::unique_lock<std::mutex> lk(im->qmu);
-            im->qcv.wait_for(lk, std::chrono::milliseconds(200), [&] { return im->stop.load() || !im->q.empty(); });
-            if (im->q.empty()) continue;
-            payload = std::move(im->q.front());
-            im->q.pop_front();
+            im->qcv.wait_for(lk, std::chrono::milliseconds(200), [&] {
+                return im->stop.load() || !im->rawq.empty() || !im->q.empty();
+            });
+            if (!im->rawq.empty()) {
+                rawIdx = im->rawq.front();
+                im->rawq.pop_front();
+            } else if (!im->q.empty()) {
+                payload = std::move(im->q.front());
+                im->q.pop_front();
+            } else {
+                continue;
+            }
+        }
+        if (rawIdx >= 0) {
+            const size_t bytes = (size_t)im->outW * (size_t)im->outH * 4;
+            if (rawIdx >= im->sbufCount || !im->sbufPtr[rawIdx] || bytes == 0) continue;
+            raw.resize(bytes);
+            ConvertRgbaToOpaqueBgra(im->sbufPtr[rawIdx], raw.data(), bytes / 4);
+            SceneBg* o = im->owner;
+            {
+                std::lock_guard<std::mutex> lk(o->mu);
+                o->frame.swap(raw);
+                o->frameSeq++;
+                o->seqA.store(o->frameSeq);
+            }
+            o->active = true;
+            o->lastFrameMs.store(GetTickCount64());
+            unsigned long long n = ++o->framesShown;
+            int rc = ++im->sbufRawFrames;
+            if (rc == 1 || rc % 600 == 0) LogLine(L"scene: frame %llu raw (%dx%d via shared buffer)", n, im->outW, im->outH);
+            if (rc == 1 || rc % 60 == 0) SceneTrace(L"raw frame n=%llu (%dx%d)", n, im->outW, im->outH);
+            // The WebView2 callback and all COM calls stay on its apartment thread. This small
+            // notification only asks that thread to send the ack after the worker has finished
+            // reading the shared slot; the page is free to reuse it as soon as the ack arrives.
+            if (im->hwnd) PostMessageW(im->hwnd, WM_APP + 0x51, (WPARAM)rawIdx, 0);
+            continue;
         }
         if (DecodeFrame(im->wic.Get(), payload, im->outW, im->outH, dst)) {
             SceneBg* o = im->owner;
@@ -411,24 +471,22 @@ void SceneBg::Impl::Worker(SceneBg::Impl* im) {
     CoUninitialize();
 }
 
-namespace {
-
-LRESULT CALLBACK SceneWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+LRESULT CALLBACK SceneBg::Impl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        const CREATESTRUCTW* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+    } else if (msg == WM_APP + 0x51) {
+        Impl* im = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        int idx = (int)wp;
+        if (im && im->web && idx >= 0 && idx < im->sbufCount) {
+            wchar_t ack[64];
+            swprintf_s(ack, L"{\"t\":\"ack\",\"i\":%d}", idx);
+            im->web->PostWebMessageAsJson(ack);
+        }
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-
-void EnsureWindowClass() {
-    static bool done = false;
-    if (done) return;
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = SceneWndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"MacLockSceneView";
-    RegisterClassW(&wc);
-    done = true;
-}
-
-} // namespace
 
 // Microsoft::WRL::Callback is not part of the WRL shipped with the Windows SDK for desktop apps,
 // so the three WebView2 completion / event handlers are implemented by hand.
@@ -516,37 +574,17 @@ void SceneBg::OnWebMessage(const std::wstring& msg) {
     }
     if (type == L"raw") {
         // Raw pixel frame: the page wrote RGBA straight into one of the shared buffers and only
-        // sent a tiny notification. No JPEG encode / decode / base64 on either side.
+        // sent a tiny notification. Keep this WebView2 callback short: the worker does the bulk
+        // copy, colour conversion and publish, then asks this UI thread to send the slot ack.
         int idx = -1;
         size_t ip = msg.find(L"\"i\":");
         if (ip != std::wstring::npos) idx = _wtoi(msg.c_str() + ip + 4);
         if (idx < 0 || idx >= impl->sbufCount || !impl->sbufPtr[idx] || impl->outW <= 0 || impl->outH <= 0) return;
-        const size_t bytes = (size_t)impl->outW * (size_t)impl->outH * 4;
-        std::vector<BYTE> tmp(bytes);
-        memcpy(tmp.data(), impl->sbufPtr[idx], bytes);
-        // Page hands over RGBA (canvas ImageData); the renderer wants premultiplied BGRA.
-        DWORD* px = (DWORD*)tmp.data();
-        const size_t npx = bytes / 4;
-        for (size_t i = 0; i < npx; i++) {
-            DWORD v = px[i];
-            px[i] = (v & 0xFF00FF00u) | ((v & 0x000000FFu) << 16) | ((v >> 16) & 0x000000FFu) | 0xFF000000u;
-        }
-        SceneBg* o = impl->owner;
         {
-            std::lock_guard<std::mutex> lk(o->mu);
-            o->frame.swap(tmp);
-            o->frameSeq++;
-            o->seqA.store(o->frameSeq);
+            std::lock_guard<std::mutex> lk(impl->qmu);
+            impl->rawq.push_back(idx);
         }
-        o->active = true;
-        o->lastFrameMs.store(GetTickCount64());
-        unsigned long long n = ++o->framesShown;
-        int rc = ++impl->sbufRawFrames;
-        if (rc == 1 || rc % 600 == 0) LogLine(L"scene: frame %llu raw (%dx%d via shared buffer)", n, impl->outW, impl->outH);
-        if (rc == 1 || rc % 60 == 0) SceneTrace(L"raw frame n=%llu (%dx%d)", n, impl->outW, impl->outH);
-        wchar_t ack[64];
-        swprintf_s(ack, L"{\"t\":\"ack\",\"i\":%d}", idx);
-        if (impl->web) impl->web->PostWebMessageAsJson(ack);
+        impl->qcv.notify_one();
         return;
     }
     // log / diag / loaded / ready ...
@@ -642,9 +680,19 @@ void SceneBg::Impl::UiMain(Impl* im) {
         LogLine(L"scene: OpenDesktop(Default) failed err=%lu -> staying on the current desktop", GetLastError());
     }
 
-    EnsureWindowClass();
+    {
+        static bool classReady = false;
+        if (!classReady) {
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = &Impl::WndProc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"MacLockSceneView";
+            RegisterClassW(&wc);
+            classReady = true;
+        }
+    }
     im->hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"MacLockSceneView", L"MacLockSceneView", WS_POPUP,
-                               -4000, -4000, im->outW, im->outH, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                               -4000, -4000, im->outW, im->outH, nullptr, nullptr, GetModuleHandleW(nullptr), im);
     if (!im->hwnd) {
         LogLine(L"scene: CreateWindowExW failed err=%lu", GetLastError());
         im->uiReady = true;
@@ -819,11 +867,13 @@ void SceneBg::Stop() {
     im->stop = true;
     im->qcv.notify_all();
     im->server.Stop();
+    // The worker only reads the shared slots and posts acknowledgements. Drain it while the UI
+    // thread (which owns the WebView2 objects and the window) is still alive.
+    if (im->worker.joinable()) im->worker.join();
     if (im->ui.joinable()) {
         if (im->uiTid) PostThreadMessageW(im->uiTid, WM_QUIT, 0, 0);
         im->ui.join();
     }
-    if (im->worker.joinable()) im->worker.join();
     for (int i = 0; i < 4; i++) { im->sbuf[i].Reset(); im->sbufPtr[i] = nullptr; }
     im->sbufCount = 0;
     if (!im->userDataDir.empty()) DeleteDirTree(im->userDataDir);   // best effort

@@ -1114,6 +1114,15 @@ static DWORD WINAPI PreVerifyThread(LPVOID param)
                 ok = TRUE;
             }
         }
+        if (!ok && err == ERROR_ACCOUNT_LOCKED_OUT)
+        {
+            // The OS refused to evaluate this credential because earlier attempts locked the account.
+            // Do not claim the password is wrong and do not send it into the native progress flow.
+            InterlockedExchange(&g_verifyBusy, 0);
+            LogCp(L"PreVerify: account temporarily locked -> ask host to return to native logon");
+            BridgeWriteLine(L"VERDICT locked");
+            return 0;
+        }
         if (!ok)
         {
             InterlockedExchange(&g_verifyBusy, 0);

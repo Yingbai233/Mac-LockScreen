@@ -19,7 +19,7 @@
 
 ## 安装方式
 
-- 免安装：从 GitHub Releases 下载 `Mac-LockScreen-v1.0.0-win-x64.zip`，解压到固定目录。
+- 免安装：从 GitHub Releases 下载 `Mac-LockScreen-v1.0.1-win-x64.zip`，解压到固定目录。
 - 双击 `MacLockScreenSetting.exe`，进入「关于 → 软件服务」，点击「启动服务」并允许管理员权限，即可完成启用，无需运行安装脚本。
 - 需要移动目录时，先关闭服务，移动后再启动服务。
 - 卸载时先关闭服务，再删除整个文件夹即可。
@@ -66,7 +66,7 @@
 
 ### Installation
 
-- Portable: Download `Mac-LockScreen-v1.0.0-win-x64.zip` from GitHub Releases and extract it to a permanent folder.
+- Portable: Download `Mac-LockScreen-v1.0.1-win-x64.zip` from GitHub Releases and extract it to a permanent folder.
 - Double-click `MacLockScreenSetting.exe`, go to **About → Software Service**, click **Start Service**, and allow administrator privileges. No installation script is required.
 - To move the folder, stop the service first, move the folder, and then start the service again.
 - To uninstall, stop the service first, then delete the entire folder.
@@ -89,3 +89,15 @@
 - [0kzh/glisse](https://github.com/0kzh/glisse) (MIT): Reference for liquid glass controls and experimental integration.
 - [SeaSinvo/PhigrOSLock](https://github.com/SeaSinvo/PhigrOSLock) (MIT): Foundational design ideas and implementation approach.
 - [zagnut531/macOS-26-Icons](https://github.com/zagnut531/macOS-26-Icons): Icon assets for the settings sidebar.
+
+## 开发记录
+
+### 修复：首次开机静态阶段液态玻璃取色错误（2026-12-28 20:13）
+
+- 首次开机时宿主以静态模式展示动态壁纸的原生分辨率快照，此时视频 / Scene 后端尚未启动。时钟、日期和密码框的玻璃烘焙却因后端为空重新解析壁纸，读到了 Wallpaper Engine 的方形封面图，而不是屏幕上实际显示的宽屏快照，导致折射内容和自动明暗判断取色错位，看起来像玻璃效果丢失。
+- `src/host/host_window.cpp` 的 `BakeGlassSurface` 与 `BuildDateGlass` 现在优先从 `bgStillSource`（当前实际绘制的静帧）采样；没有可读帧时才保留原有回退。动态帧正常播放时仍直接读取实时帧，玻璃公式与配置未改。
+- 仅重新编译部署宿主；备份 `build/host_window_before_boot_glass_source.cpp`，脚本 `build/deploy_boot_glass.ps1`，结果 `build/boot_glass.result`（exit=0）、`build/boot_glass.service`（Running）。首次开机的实机重启效果尚未复测。
+
+## 锁屏样式预览
+
+设置程序的「锁屏样式」页顶部提供只读实时预览，使用与锁屏相同的渲染逻辑和当前壁纸静态高清图，修改样式参数后即时更新。预览显示真实的日期、时钟、头像、用户名、密码框与电源按钮；预览窗与参数区一起滚动，参数行保持正常间距。双击可全屏预览，按 Esc 返回。开发版设置与分发版设置均支持该预览。

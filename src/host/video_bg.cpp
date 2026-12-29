@@ -5,11 +5,29 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <cstring>
+#include <emmintrin.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
 using Microsoft::WRL::ComPtr;
+
+// Copy a decoded RGB32 row into the lock-window buffer and force its fourth byte opaque. The
+// hardware decoder leaves that padding byte at zero. SSE2 does four pixels per move and ORs only
+// the alpha lanes, so BGR bits are byte-for-byte identical to the old memcpy + scalar alpha fill.
+static void CopyRgb32RowOpaque(BYTE* dst, const BYTE* src, int pixels) {
+    const __m128i opaque = _mm_set1_epi32((int)0xFF000000u);
+    int x = 0;
+    for (; x + 4 <= pixels; x += 4) {
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + (size_t)x * 4));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)x * 4), _mm_or_si128(v, opaque));
+    }
+    for (; x < pixels; ++x) {
+        const BYTE* s = src + (size_t)x * 4;
+        BYTE* d = dst + (size_t)x * 4;
+        d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+    }
+}
 
 // Sleep in small slices so Stop() is responsive.
 static void SleepWhile(std::atomic<bool>& stopReq, int ms) {
@@ -20,6 +38,35 @@ static void SleepWhile(std::atomic<bool>& stopReq, int ms) {
         ULONGLONG left = end - now;
         Sleep(left > 10 ? 10 : (DWORD)left);
     }
+}
+
+// Presentation pacing: wait on a high-resolution waitable timer in short slices so Stop stays
+// responsive. The old millisecond sleep was quantised by GetTickCount64's ~15.6 ms clock, which
+// could delay a 33 ms video frame by most of a frame interval. If the timer is unavailable the
+// loop still waits on QPC and falls back to a short Sleep; it never publishes ahead of target.
+static bool WaitUntilQpc(std::atomic<bool>& stopReq, LONGLONG target, LONGLONG qpf, HANDLE timer) {
+    const LONGLONG maxSlice = qpf / 100;   // at most 10 ms between stop checks
+    while (!stopReq.load()) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        LONGLONG left = target - now.QuadPart;
+        if (left <= 0) return true;
+        if (timer) {
+            LONGLONG slice = left < maxSlice ? left : maxSlice;
+            LARGE_INTEGER due;
+            due.QuadPart = -(slice * 10000000LL / qpf);
+            if (due.QuadPart == 0) due.QuadPart = -1;
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(timer, INFINITE);
+                continue;
+            }
+        }
+        int ms = (int)((left * 1000LL + qpf - 1) / qpf);
+        if (ms < 1) ms = 1;
+        if (ms > 10) ms = 10;
+        Sleep((DWORD)ms);
+    }
+    return false;
 }
 
 bool VideoBg::Start(const std::wstring& path, int outW, int outH, int fps) {
@@ -95,6 +142,7 @@ void VideoBg::ThreadMain(std::wstring path) {
     // Loop the clip forever: when the source reports end-of-stream we release the source reader and
     // build a fresh one from the start (SetCurrentPosition on an EOS reader was unreliable: playback
     // simply stopped at the end of the first pass).
+    HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     while (!stopReq.load()) {
         IMFSourceReader* reader = nullptr;
         HRESULT hr = E_FAIL;
@@ -263,18 +311,9 @@ void VideoBg::ThreadMain(std::wstring path) {
             }
             if (!sample) { SleepWhile(stopReq, 1); continue; }
 
-            // Pace according to the sample timestamp (100 ns units since the loop start).
-            LARGE_INTEGER nowq;
-            QueryPerformanceCounter(&nowq);
-            LONGLONG elapsed100 = (LONGLONG)((nowq.QuadPart - t0.QuadPart) * 10000000LL / qpf.QuadPart);
-            LONGLONG wait100 = ts - elapsed100;
-            if (wait100 > 0) {
-                LONGLONG ms = wait100 / 10000;
-                if (ms > 0) SleepWhile(stopReq, (int)(ms > 2000 ? 2000 : ms));
-            }
-
             // Decode to a contiguous RGB32 buffer and copy it row by row (pitch may be padded).
             IMFMediaBuffer* buf = nullptr;
+            bool haveFrame = false;
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
                 BYTE* data = nullptr;
                 DWORD len = 0;
@@ -282,11 +321,7 @@ void VideoBg::ThreadMain(std::wstring path) {
                     UINT pitch = len / (DWORD)fh;
                     if (fw == ow && fh == oh) {
                         for (int y = 0; y < oh; ++y) {
-                            memcpy(local.data() + (size_t)y * ow * 4, data + (size_t)y * pitch, (size_t)ow * 4);
-                            // Hardware-decoded RGB32 frames carry alpha = 0 (the 4th byte is just
-                            // padding). Our D2D bitmap is premultiplied BGRA, so force opaque.
-                            BYTE* row = local.data() + (size_t)y * ow * 4;
-                            for (int x = 0; x < ow; ++x) row[x * 4 + 3] = 255;
+                            CopyRgb32RowOpaque(local.data() + (size_t)y * ow * 4, data + (size_t)y * pitch, ow);
                         }
                     } else {
                         // The decoder delivered a bigger frame than the lock window (e.g. 4K source):
@@ -318,6 +353,21 @@ void VideoBg::ThreadMain(std::wstring path) {
                         }
                     }
                     buf->Unlock();
+                    haveFrame = true;
+                } else if (data) {
+                    buf->Unlock();
+                }
+                buf->Release();
+            }
+            // Prepare the frame first, then pace its publication against the sample timestamp
+            // (100 ns units since loop start). Conversion is no longer added after the deadline.
+            if (haveFrame && ts > 0) {
+                LONGLONG target = t0.QuadPart + (ts / 10000000LL) * qpf.QuadPart
+                                  + ((ts % 10000000LL) * qpf.QuadPart) / 10000000LL;
+                WaitUntilQpc(stopReq, target, qpf.QuadPart, paceTimer);
+            }
+            if (haveFrame) {
+                {
 
                     // Cap the displayed rate at the configured wallpaper frame rate. QPC (not
                     // GetTickCount64, whose ~15.6 ms granularity made a "30 fps" cap really deliver
@@ -345,10 +395,7 @@ void VideoBg::ThreadMain(std::wstring path) {
                         framesShown.store(shown);
                         active.store(true);
                     }
-                } else if (data) {
-                    buf->Unlock();
                 }
-                buf->Release();
             }
             sample->Release();
 
@@ -363,6 +410,7 @@ void VideoBg::ThreadMain(std::wstring path) {
         loops++;
         LogLine(L"video: end of stream -> looping (loop %d, %llu frames shown)", loops, shown);
     }
+    if (paceTimer) CloseHandle(paceTimer);
     running.store(false);
     LogLine(L"video: stopped (%llu frames shown)", shown);
     if (hwCtx) hwCtx->Release();

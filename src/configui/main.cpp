@@ -1,4 +1,4 @@
-// Mac-LockScreen 设置 — a macOS-style settings window (custom frame, traffic lights, Direct2D).
+﻿// Mac-LockScreen 设置 — a macOS-style settings window (custom frame, traffic lights, Direct2D).
 // Writes config.ini next to the executables.
 #include <windows.h>
 #include <windowsx.h>
@@ -23,10 +23,17 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/util.h"
+#include "lock_preview.h"
 
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Callback;
@@ -53,9 +60,18 @@ static ComPtr<ID2D1SolidColorBrush> g_brush;
 static ComPtr<IWICImagingFactory> g_wic;
 static ComPtr<IWICBitmap> g_frameBmp;     // current frame (premultiplied PBGRA), also the backdrop source
 static ComPtr<IWICBitmap> g_glassBmp;     // blurred copy of the pixels behind the sidebar card
+static ComPtr<ID2D1Bitmap> g_glassD2D;  // stable D2D view of the lifted WIC underlay
+static ID2D1RenderTarget* g_glassD2DTarget = nullptr;
+static IWICBitmap* g_glassD2DSource = nullptr;
 static int g_gbX = 0, g_gbY = 0, g_gbW = 0, g_gbH = 0;   // ROI of g_glassBmp inside the logical frame
 static UINT g_frameW = 0, g_frameH = 0;
-static ComPtr<IDWriteTextFormat> g_tTitle, g_tLabel, g_tValue, g_tSmall, g_tSide, g_tSideBold, g_tCenter, g_tCenterBold, g_tSideTitle, g_tPopup;
+static bool g_scrollFastPaint = false;     // this frame only moves scroll content; sidebar glass is reusable
+static bool ControlMotionActive();
+static HBITMAP g_presentDib = nullptr;     // persistent layered-window upload surface
+static HDC g_presentDc = nullptr;
+static void* g_presentBits = nullptr;
+static int g_presentW = 0, g_presentH = 0;
+static ComPtr<IDWriteTextFormat> g_tTitle, g_tLabel, g_tRowLabel, g_tValue, g_tSmall, g_tSide, g_tSideBold, g_tCenter, g_tCenterBold, g_tSideTitle, g_tPopup;
 static std::wstring g_fontFamily;
 
 static Config g_cfg;
@@ -82,6 +98,29 @@ static D2D1_RECT_F g_wpPopupAnchor = D2D1::RectF(0, 0, 0, 0);
 static int g_shotPopupUid = 0;             // --popup UID: offscreen preview of a wallpaper-page menu
 static bool g_bgOnly = false;              // clean backdrop pass: draw page content only, no controls/menu
 
+// Read-only font preview rendered by the product's own LockWindow in this process.  It uses
+// the same current wallpaper still and liquid-glass clock as the lock screen; only the top
+// band is drawn into the settings card.  It never loads or controls the running host/service.
+static bool g_lockPreviewDirty = true;
+static int g_lockPreviewKind = 0;          // 2 = font preview, 3 = full ordinary lock-screen style preview
+static std::wstring g_fontPreviewTimeKey; // displayed minute/second of the cached preview
+static std::wstring g_stylePreviewTimeKey;
+static ComPtr<IWICBitmap> g_lockPreviewWic;
+static ComPtr<ID2D1Bitmap> g_lockPreviewBmp;
+static D2D1_RECT_F g_lockPreviewRect = {0, 0, 0, 0};
+static bool g_lockPreviewFull = false;
+static bool g_escapeAfterPreviewFull = false;
+static LONG_PTR g_lockFullSavedStyle = 0, g_lockFullSavedExStyle = 0;
+static WINDOWPLACEMENT g_lockFullSavedPlacement{sizeof(WINDOWPLACEMENT)};
+static int g_styleMaxScroll = 0;
+// Smooth wheel scrolling: wheel input advances a target, and a frame timer eases the
+// displayed offset toward it on a curve instead of jumping one wheel notch at a time.
+static float g_styleScrollPos = 0.f, g_styleScrollTarget = 0.f;
+static ULONGLONG g_styleScrollTick = 0;
+static bool g_styleScrollAnim = false;
+static constexpr UINT_PTR kStyleScrollTimer = 1341;
+static D2D1_RECT_F g_styleCardRect = {0, 0, 0, 0};
+
 // Wallpaper-page popup menus: their own liquid-glass material (settings-only, persisted in
 // data\PopupGlass.ini).  Kept out of Config on purpose so tuning a menu
 // never changes the lock-screen host ABI or rewrites its LiquidGlass.ini.
@@ -90,17 +129,30 @@ struct PopupGlassParams {
     int tint = 0, tintDark = 8, lift = 149, bias = 0, rimLight = 32, rimDark = 0, rimWidth = 3;
     int glare = 4, top = 8, dim = 0;
     // Pure white veil inside the menu. 0..100 is its opacity in percent.
-    int whiteMask = 72;
+    int whiteMask = 49;
+    // Settings-window title backdrop: linear-light blur, white veil and fade radius.
+    int topBlur = 0, topWhiteMask = 50, topRadius = 59, topHeight = 9;
     // height / tint / tintDark / glare / top are fixed internal constants now:
     // they are not loaded, exposed as controls, or written back to PopupGlass.ini.
 };
+static PopupGlassParams SidebarGlassDefaults() {
+    PopupGlassParams d;
+    d.blur = 3; d.refract = 150; d.bend = 80; d.dispersion = 0; d.edge = 20;
+    d.whiteMask = 72; d.rimLight = 32; d.rimWidth = 3; d.rimDark = 0;
+    return d;
+}
+static PopupGlassParams g_sbg;
+static bool g_sbgLoaded = false, g_sbgDirty = false;
 static PopupGlassParams g_pg;
+static void DrawTopGradientBlur();
 static bool g_pgLoaded = false, g_pgDirty = false;
 // Pure white veil inside the search capsule (0..100%).  The value lives in the
 // settings-owned data\SearchGlassDev.ini sidecar, not in the lock-screen config ABI.
-static int g_searchWhiteMask = 66;
+static constexpr int kSearchWhiteMaskDefault = 69;
+static int g_searchWhiteMask = kSearchWhiteMaskDefault;
 static std::wstring GlassDataDir() { return PathJoin(GetExeDir(), L"data"); }
 static std::wstring PopupGlassPath() { return PathJoin(GlassDataDir(), L"PopupGlass.ini"); }
+static std::wstring SidebarGlassPath() { return PathJoin(GlassDataDir(), L"SidebarGlass.ini"); }
 
 // ---- lock-screen HD still snapshots (written by the host for dynamic video/Scene wallpapers) ----
 // The cache is disposable: the host keeps the currently displayed still in memory and re-captures
@@ -574,6 +626,7 @@ static bool RunElevatedServiceHelper(const wchar_t* verb, DWORD& exitCode) {
     return finished;
 }
 static bool DrawPopupLiquidGlass(const D2D1_RECT_F& rc, float radius, int previewBg = 0);
+static bool DrawSidebarLiquidGlass(const D2D1_RECT_F& rc, float radius, int previewBg = 0);
 static void LoadPopupGlass() {
     if (g_pgLoaded) return;
     g_pgLoaded = true;
@@ -605,6 +658,10 @@ static void LoadPopupGlass() {
     g_pg.rimDark = GetPrivateProfileIntW(L"popup", L"rim_dark", d.rimDark, path.c_str());
     g_pg.rimWidth = GetPrivateProfileIntW(L"popup", L"rim_width", d.rimWidth, path.c_str());
     g_pg.dim = GetPrivateProfileIntW(L"popup", L"dim", d.dim, path.c_str());
+    g_pg.topBlur = GetPrivateProfileIntW(L"popup", L"top_blur", d.topBlur, path.c_str());
+    g_pg.topWhiteMask = GetPrivateProfileIntW(L"popup", L"top_white_mask", d.topWhiteMask, path.c_str());
+    g_pg.topRadius = GetPrivateProfileIntW(L"popup", L"top_radius", d.topRadius, path.c_str());
+    g_pg.topHeight = GetPrivateProfileIntW(L"popup", L"top_height", d.topHeight, path.c_str());
     g_pg.blur = std::max(0, std::min(40, g_pg.blur));
     g_pg.refract = std::max(0, std::min(150, g_pg.refract));
     g_pg.bend = std::max(0, std::min(80, g_pg.bend));
@@ -617,6 +674,10 @@ static void LoadPopupGlass() {
     g_pg.rimDark = std::max(0, std::min(100, g_pg.rimDark));
     g_pg.rimWidth = std::max(0, std::min(120, g_pg.rimWidth));
     g_pg.dim = std::max(0, std::min(60, g_pg.dim));
+    g_pg.topBlur = std::max(0, std::min(40, g_pg.topBlur));
+    g_pg.topWhiteMask = std::max(0, std::min(100, g_pg.topWhiteMask));
+    g_pg.topRadius = std::max(0, std::min(400, g_pg.topRadius));
+    g_pg.topHeight = std::max(0, std::min(400, g_pg.topHeight));
 }
 static void SavePopupGlass() {
     const std::wstring path = PopupGlassPath();
@@ -632,6 +693,47 @@ static void SavePopupGlass() {
     put(L"white_mask", g_pg.whiteMask);
     put(L"bias", g_pg.bias); put(L"rim_light", g_pg.rimLight); put(L"rim_width", g_pg.rimWidth);
     put(L"dim", g_pg.dim); put(L"rim_dark", g_pg.rimDark);
+    put(L"top_blur", g_pg.topBlur); put(L"top_white_mask", g_pg.topWhiteMask); put(L"top_radius", g_pg.topRadius);
+    put(L"top_height", g_pg.topHeight);
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN);
+}
+
+static void LoadSidebarGlass() {
+    if (g_sbgLoaded) return;
+    g_sbgLoaded = true;
+    const std::wstring path = SidebarGlassPath();
+    const PopupGlassParams d = SidebarGlassDefaults();
+    g_sbg.blur = GetPrivateProfileIntW(L"sidebar", L"blur", d.blur, path.c_str());
+    g_sbg.refract = GetPrivateProfileIntW(L"sidebar", L"refract", d.refract, path.c_str());
+    g_sbg.bend = GetPrivateProfileIntW(L"sidebar", L"bend", d.bend, path.c_str());
+    g_sbg.dispersion = GetPrivateProfileIntW(L"sidebar", L"dispersion", d.dispersion, path.c_str());
+    g_sbg.edge = GetPrivateProfileIntW(L"sidebar", L"edge", d.edge, path.c_str());
+    g_sbg.whiteMask = GetPrivateProfileIntW(L"sidebar", L"white_mask", d.whiteMask, path.c_str());
+    g_sbg.rimLight = GetPrivateProfileIntW(L"sidebar", L"rim_light", d.rimLight, path.c_str());
+    g_sbg.rimDark = GetPrivateProfileIntW(L"sidebar", L"rim_dark", d.rimDark, path.c_str());
+    g_sbg.rimWidth = GetPrivateProfileIntW(L"sidebar", L"rim_width", d.rimWidth, path.c_str());
+    g_sbg.blur = std::max(0, std::min(40, g_sbg.blur));
+    g_sbg.refract = std::max(0, std::min(150, g_sbg.refract));
+    g_sbg.bend = std::max(0, std::min(80, g_sbg.bend));
+    g_sbg.dispersion = std::max(0, std::min(100, g_sbg.dispersion));
+    g_sbg.edge = std::max(0, std::min(60, g_sbg.edge));
+    g_sbg.whiteMask = std::max(0, std::min(100, g_sbg.whiteMask));
+    g_sbg.rimLight = std::max(0, std::min(300, g_sbg.rimLight));
+    g_sbg.rimDark = std::max(0, std::min(100, g_sbg.rimDark));
+    g_sbg.rimWidth = std::max(0, std::min(120, g_sbg.rimWidth));
+}
+static void SaveSidebarGlass() {
+    const std::wstring path = SidebarGlassPath();
+    CreateDirRecursive(GlassDataDir());
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(path.c_str());
+    auto put = [&](const wchar_t* key, int value) {
+        WritePrivateProfileStringW(L"sidebar", key, std::to_wstring(value).c_str(), path.c_str());
+    };
+    put(L"blur", g_sbg.blur); put(L"refract", g_sbg.refract); put(L"bend", g_sbg.bend);
+    put(L"dispersion", g_sbg.dispersion); put(L"edge", g_sbg.edge);
+    put(L"white_mask", g_sbg.whiteMask); put(L"rim_light", g_sbg.rimLight);
+    put(L"rim_width", g_sbg.rimWidth); put(L"rim_dark", g_sbg.rimDark);
     SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN);
 }
 
@@ -683,19 +785,169 @@ struct WeWallpaper {
     std::wstring title;
     std::wstring type;
     std::wstring preview;
+    std::wstring dependency;   // preset parent item id (when project.json omits type)
+    std::wstring legacyFile;   // old official projects use a JSON scene file without type
     Microsoft::WRL::ComPtr<ID2D1Bitmap> thumb;   // lazily decoded preview thumbnail (render-target bound)
     bool thumbTried = false;
+    bool thumbFailed = false;
 };
 static std::vector<WeWallpaper> g_weItems;
 static bool g_weLoaded = false;
 static std::wstring g_weLoadedDir;
-static int g_weScroll = 0;                 // grid: row offset
+static int g_weScroll = 0;                 // legacy first-column hint (layout is horizontal now)
 static std::wstring g_weQuery;             // wallpaper grid search text
-static int g_weMaxScroll = 0;
+static int g_weMaxScroll = 0;              // horizontal travel in logical pixels
 static D2D1_RECT_F g_weListRect = D2D1::RectF(0, 0, 0, 0);
 static int g_weViewCount = 0;
 static int g_weVisibleRows = 0;
 static float g_weTrackTop = 0, g_weTrackBottom = 0;
+// Horizontal type lanes.  Three populated kinds (the usual scene/video/web
+// library) get generous previews; if an "other" kind also exists, all four are
+// compacted just enough to keep every lane inside the same viewport.  These
+// dimensions drive both thumbnail decoding and painting.
+static float kWeTileW = 154.f;
+static constexpr float kWeTileAspect = 0.5625f;
+static float kWeTileH = 99.f;
+static constexpr float kWeGapX = 14.f;
+static constexpr float kWeHeadingH = 20.f;
+static constexpr float kWeHeadingGap = 10.f;
+static constexpr float kWeTitleH = 17.f;
+static float kWeLaneGap = 30.f;
+static float kWeLaneH = kWeHeadingH + kWeHeadingGap + kWeTileH + kWeTitleH + kWeLaneGap;
+static void WeThumbTargetSize(int& tw, int& th) {
+    tw = (int)(kWeTileW * 1.3f);
+    th = (int)(kWeTileH * 1.3f);
+}
+
+// Smooth wheel scrolling for every list.  Wheel input advances a target; a frame timer
+// eases the fractional position toward it with a frame-rate independent ease-out curve.
+struct SmoothScrollState {
+    float pos = 0.f, target = 0.f;
+    ULONGLONG tick = 0;
+    bool anim = false;
+};
+static SmoothScrollState g_searchSmooth, g_fontSmooth;
+// Every wallpaper shelf scrolls on its own, so wheeling one row leaves the others still.
+static SmoothScrollState g_weSmooth[4];
+static float g_weLaneMaxScroll[4] = {};
+static D2D1_RECT_F g_weLaneWheelRect[4] = {};
+static float g_weRowStep = 80.f;
+static void ResetSmoothScroll(SmoothScrollState& s) { s.pos = 0.f; s.target = 0.f; s.tick = 0; s.anim = false; }
+static void ResetWeSmoothScrolls() {
+    for (auto& s : g_weSmooth) ResetSmoothScroll(s);
+}
+static bool WeLanesAnimating() {
+    for (const auto& s : g_weSmooth) if (s.anim) return true;
+    return false;
+}
+static bool WeLanesTravelling() {
+    for (const auto& s : g_weSmooth) if (s.anim && s.pos > 0.001f) return true;
+    return false;
+}
+static void ClampSmoothScroll(SmoothScrollState& s, float maxPx) {
+    maxPx = std::max(0.f, maxPx);
+    s.target = std::max(0.f, std::min(maxPx, s.target));
+    s.pos = std::max(0.f, std::min(maxPx, s.pos));
+    if (s.anim && fabsf(s.target - s.pos) < 0.05f) { s.pos = s.target; s.anim = false; }
+}
+static void WheelSmoothScroll(SmoothScrollState& s, float deltaPx, float maxPx) {
+    maxPx = std::max(0.f, maxPx);
+    if (!s.anim) {
+        s.pos = std::max(0.f, std::min(maxPx, s.pos));
+        s.target = s.pos;
+        s.tick = GetTickCount64();
+    }
+    s.target = std::max(0.f, std::min(maxPx, s.target + deltaPx));
+    if (fabsf(s.target - s.pos) < 0.05f) {
+        s.pos = s.target;
+        s.anim = false;
+    } else {
+        // Start from the current position and let the timer animate every pixel of the travel.
+        s.anim = true;
+        // Re-arm unconditionally: the shared timer may have been stopped by another pane.
+        SetTimer(g_hwnd, kStyleScrollTimer, 15, nullptr);
+        g_scrollFastPaint = true;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+}
+static bool StepSmoothScroll(SmoothScrollState& s, ULONGLONG now) {
+    if (fabsf(s.target - s.pos) < 0.05f) { s.pos = s.target; s.anim = false; return false; }
+    float dt = s.tick ? (float)(now - s.tick) * 0.001f : 0.015f;
+    s.tick = now;
+    if (dt > 0.05f) dt = 0.05f;
+    const float k = 1.f - expf(-dt * 22.f);
+    s.pos += (s.target - s.pos) * k;
+    if (fabsf(s.target - s.pos) < 0.05f) { s.pos = s.target; s.anim = false; }
+    else s.anim = true;
+    return true;
+}
+
+// The sidebar navigation uses its own vertical motion. A short list has no in-range
+// travel, so wheel input stretches the list with rubber-band resistance; after input
+// stops it eases back to the in-range position. Longer lists still scroll normally.
+struct SidebarNavMotion {
+    float pos = 0.f;       // scrollTop: positive carries rows upward
+    float logical = 0.f;   // in-range scroll position
+    float pull = 0.f;      // raw out-of-range distance
+    float target = 0.f;
+    ULONGLONG tick = 0, lastWheel = 0;
+    bool anim = false;
+};
+static SidebarNavMotion g_sidebarNavMotion;
+static D2D1_RECT_F g_sidebarNavViewport = {0, 0, 0, 0};
+static float g_sidebarNavMaxScroll = 0.f;
+static float SidebarNavRubber(float pull, float extent) {
+    const float limit = std::max(24.f, std::min(68.f, extent * 0.12f));
+    return limit * pull / (limit + fabsf(pull));
+}
+static bool SidebarNavAnimating() { return g_sidebarNavMotion.anim; }
+static void SidebarNavWheel(float deltaPx) {
+    SidebarNavMotion& m = g_sidebarNavMotion;
+    const ULONGLONG now = GetTickCount64();
+    if (!m.anim) {
+        m.pos = m.target;
+        m.tick = now;
+    }
+    m.lastWheel = now;
+    float next = m.logical + m.pull + deltaPx;
+    const float maxPx = std::max(0.f, g_sidebarNavMaxScroll);
+    if (next < 0.f) {
+        m.logical = 0.f;
+        m.pull = next;
+    } else if (next > maxPx) {
+        m.logical = maxPx;
+        m.pull = next - maxPx;
+    } else {
+        m.logical = next;
+        m.pull = 0.f;
+    }
+    const float extent = std::max(1.f, g_sidebarNavViewport.bottom - g_sidebarNavViewport.top);
+    m.target = m.logical + SidebarNavRubber(m.pull, extent);
+    m.anim = true;
+    SetTimer(g_hwnd, kStyleScrollTimer, 15, nullptr);
+    g_scrollFastPaint = true;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+static bool StepSidebarNavMotion(ULONGLONG now) {
+    SidebarNavMotion& m = g_sidebarNavMotion;
+    if (!m.anim) return false;
+    if (m.pull != 0.f && now - m.lastWheel > 72) {
+        m.pull = 0.f;
+        m.target = m.logical;
+    }
+    float dt = m.tick ? (float)(now - m.tick) * 0.001f : 0.015f;
+    m.tick = now;
+    if (dt > 0.05f) dt = 0.05f;
+    const bool returning = m.pull == 0.f;
+    const float k = 1.f - expf(-dt * (returning ? 17.f : 24.f));
+    m.pos += (m.target - m.pos) * k;
+    if (fabsf(m.target - m.pos) < 0.04f) {
+        m.pos = m.target;
+        if (returning) m.anim = false;
+    }
+    return true;
+}
+
 
 enum HitKind { H_TRAFFIC, H_SIDEBAR, H_TOGGLE, H_CHOICE, H_SLIDER, H_TEXT, H_BUTTON, H_FONTSLOT, H_FONTITEM, H_FONTSCROLL, H_FONTSEARCH, H_SIDESEARCH, H_SEARCHITEM, H_SEARCHSCROLL,
                H_WEITEM, H_WESCROLL, H_WEFOLLOW, H_DROPDOWN, H_POPUPITEM, H_FOLDERPICK };
@@ -727,6 +979,43 @@ struct Row {
 
 static std::vector<Hit> g_hits;
 static std::vector<Hit> g_hitsPrev;       // hit map of the last painted frame (used while painting)
+// Fast wallpaper-shelf scrolling: the page outside the moving shelves is rendered
+// once into a reusable WIC pixmap.  Wheel frames restore that exact page-only base and
+// redraw only the shelves, instead of rebuilding every static control, preview and text.
+static bool g_weSuppressGridPaint = false;
+static bool g_weBaseValid = false;
+static int g_weBaseW = 0, g_weBaseH = 0;
+static float g_weBaseCx = 0.f, g_weBaseCw = 0.f, g_weBaseY = 0.f;
+static std::vector<BYTE> g_weBasePixels;
+static std::vector<Hit> g_weBaseHits;
+static void InvalidateWePaintCache() { g_weBaseValid = false; }
+static bool SnapshotWePaintBase() {
+    if (!g_frameBmp || g_frameW == 0 || g_frameH == 0) return false;
+    ComPtr<IWICBitmapLock> sl;
+    WICRect rc = {0, 0, (INT)g_frameW, (INT)g_frameH};
+    if (FAILED(g_frameBmp->Lock(&rc, WICBitmapLockRead, &sl))) return false;
+    UINT stride = 0, cb = 0; BYTE* sp = nullptr;
+    if (FAILED(sl->GetStride(&stride)) || FAILED(sl->GetDataPointer(&cb, &sp)) || !sp || cb < (size_t)stride * g_frameH) return false;
+    g_weBaseW = g_frameW; g_weBaseH = g_frameH;
+    const size_t rowBytes = (size_t)g_frameW * 4;
+    g_weBasePixels.resize(rowBytes * (size_t)g_frameH);
+    for (int y = 0; y < g_frameH; ++y)
+        memcpy(g_weBasePixels.data() + rowBytes * (size_t)y, sp + (size_t)stride * (size_t)y, rowBytes);
+    return true;
+}
+static bool RestoreWePaintBase() {
+    if (!g_frameBmp || !g_weBaseValid || g_weBaseW != (int)g_frameW || g_weBaseH != (int)g_frameH) return false;
+    ComPtr<IWICBitmapLock> sl;
+    WICRect rc = {0, 0, (INT)g_frameW, (INT)g_frameH};
+    if (FAILED(g_frameBmp->Lock(&rc, WICBitmapLockWrite, &sl))) return false;
+    UINT stride = 0, cb = 0; BYTE* sp = nullptr;
+    if (FAILED(sl->GetStride(&stride)) || FAILED(sl->GetDataPointer(&cb, &sp)) || !sp || cb < (size_t)stride * g_frameH) return false;
+    const size_t rowBytes = (size_t)g_frameW * 4;
+    for (int y = 0; y < g_frameH; ++y)
+        memcpy(sp + (size_t)stride * (size_t)y, g_weBasePixels.data() + rowBytes * (size_t)y, rowBytes);
+    return true;
+}
+
 
 static std::wstring L(const wchar_t* zh, const wchar_t* en) { return I18nText(g_langId, zh, en); }
 
@@ -850,8 +1139,10 @@ static void CreateFormats();
 static void PaintSearchOnly();
 
 static void SetDirty() {
+    InvalidateWePaintCache();  // static page pixels changed
     g_glassDirtyOnly = false;
     g_dirty = true;
+    g_lockPreviewDirty = true;
     g_status.clear();
     CreateFormats();  // font choices apply to this window at once
     // Apply immediately: write config.ini a moment after the last change; the lock screen host
@@ -1042,30 +1333,69 @@ static std::wstring UiWeDir() {
     return L"";
 }
 
-// Reads a "key": "value" string field out of a project.json (tolerant mini parser; no JSON lib needed).
-static std::wstring JsonStringField(const std::wstring& text, const wchar_t* key) {
-    std::wstring pat = std::wstring(L"\"") + key + L"\"";
-    size_t p = text.find(pat);
-    if (p == std::wstring::npos) return L"";
-    size_t c = text.find(L':', p + pat.size());
-    if (c == std::wstring::npos) return L"";
-    size_t q1 = text.find(L'"', c + 1);
-    if (q1 == std::wstring::npos) return L"";
-    std::wstring out;
-    for (size_t i = q1 + 1; i < text.size(); ++i) {
-        wchar_t ch = text[i];
-        if (ch == L'"') break;
-        if (ch == L'\\' && i + 1 < text.size()) {
-            ++i;
-            wchar_t e = text[i];
-            if (e == L'n' || e == L't' || e == L'r') out += L' ';
-            else if (e == L'u') { i += 4; out += L'?'; }
-            else out += e;
-        } else {
-            out += ch;
+// Reads a string field of project.json's OUTERMOST object.  Nested property
+// definitions also contain "type":"color"/"slider"/"combo"; searching the raw
+// file for the first "type" misclassified those projects as "other".
+static std::wstring JsonTopStringField(const std::wstring& text, const wchar_t* key) {
+    const size_t n = text.size();
+    size_t i = 0;
+    auto skipWs = [&]() {
+        while (i < n && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' ||
+                         text[i] == L'\n' || text[i] == 0xFEFF)) ++i;
+    };
+    auto readString = [&](std::wstring* out) -> bool {
+        if (i >= n || text[i] != L'"') return false;
+        ++i;
+        std::wstring s;
+        while (i < n) {
+            wchar_t ch = text[i++];
+            if (ch == L'"') { if (out) *out = std::move(s); return true; }
+            if (ch == L'\\') {
+                if (i >= n) return false;
+                wchar_t e = text[i++];
+                if (e == L'n' || e == L't' || e == L'r') s += L' ';
+                else if (e == L'u') { if (i + 4 > n) return false; i += 4; s += L'?'; }
+                else s += e;
+            } else s += ch;
         }
+        return false;
+    };
+    skipWs();
+    if (i >= n || text[i] != L'{') return L"";
+    ++i;
+    const std::wstring wanted(key);
+    while (i < n) {
+        skipWs();
+        if (i >= n || text[i] == L'}') break;
+        std::wstring name;
+        if (!readString(&name)) break;
+        skipWs();
+        if (i >= n || text[i] != L':') break;
+        ++i;
+        skipWs();
+        if (name == wanted) {
+            std::wstring value;
+            return readString(&value) ? value : L"";
+        }
+        // Skip a non-matching value, including strings/braces inside nested objects.
+        if (i < n && text[i] == L'"') { if (!readString(nullptr)) break; }
+        else if (i < n && (text[i] == L'{' || text[i] == L'[')) {
+            const wchar_t open = text[i], close = open == L'{' ? L'}' : L']';
+            int depth = 0;
+            while (i < n) {
+                const wchar_t ch = text[i++];
+                if (ch == L'"') { --i; if (!readString(nullptr)) { i = n; break; } continue; }
+                if (ch == open) ++depth;
+                else if (ch == close && --depth == 0) break;
+            }
+        } else {
+            while (i < n && text[i] != L',' && text[i] != L'}') ++i;
+        }
+        skipWs();
+        if (i < n && text[i] == L',') { ++i; continue; }
+        if (i < n && text[i] == L'}') break;
     }
-    return out;
+    return L"";
 }
 
 static void ScanWeFolder(const std::wstring& parent, std::vector<std::wstring>& seen) {
@@ -1086,10 +1416,12 @@ static void ScanWeFolder(const std::wstring& parent, std::vector<std::wstring>& 
         if (!TextFileReadW(pj, text)) continue;
         WeWallpaper it;
         it.dir = dir;
-        it.title = JsonStringField(text, L"title");
-        it.type = JsonStringField(text, L"type");
+        it.title = JsonTopStringField(text, L"title");
+        it.type = JsonTopStringField(text, L"type");
+        it.dependency = JsonTopStringField(text, L"dependency");
+        it.legacyFile = JsonTopStringField(text, L"file");
         if (it.title.empty()) it.title = name;
-        std::wstring pvName = JsonStringField(text, L"preview");
+        std::wstring pvName = JsonTopStringField(text, L"preview");
         if (!pvName.empty()) {
             std::wstring f = PathJoin(dir, pvName);
             if (FileExists(f)) it.preview = f;
@@ -1113,7 +1445,7 @@ static void LoadWeWallpapers() {
     g_weLoaded = true;
     g_weLoadedDir = weDir;
     g_weItems.clear();
-    g_weScroll = 0;
+    g_weScroll = 0; ResetWeSmoothScrolls();
     if (weDir.empty()) return;
     std::vector<std::wstring> seen;
     ScanWeFolder(PathJoin(weDir, L"projects\\defaultprojects"), seen);
@@ -1126,6 +1458,49 @@ static void LoadWeWallpapers() {
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, &type, buf, &sz) == ERROR_SUCCESS)
         workspaces.push_back(PathJoin(buf, L"steamapps\\workshop\\content\\431960"));
     for (auto& ws : workspaces) ScanWeFolder(ws, seen);
+    // Preset projects may omit their own type and point at an installed parent
+    // via "dependency".  Resolve that parent's real type; old built-in visualizer
+    // projects have no type at all but contain a JSON scene instead.
+    auto pathLeaf = [](const std::wstring& p) {
+        const size_t k = p.find_last_of(L"\\/");
+        return k == std::wstring::npos ? p : p.substr(k + 1);
+    };
+    for (int pass = 0; pass < 3; ++pass) {
+        for (auto& it : g_weItems) {
+            if (!it.type.empty() || it.dependency.empty()) continue;
+            for (const auto& parent : g_weItems) {
+                if (!parent.type.empty() &&
+                    _wcsicmp(pathLeaf(parent.dir).c_str(), it.dependency.c_str()) == 0) {
+                    it.type = parent.type;
+                    break;
+                }
+            }
+        }
+    }
+    for (auto& it : g_weItems) {
+        if (it.type.empty()) {
+            const std::wstring legacy = ToLower(it.legacyFile);
+            if (legacy.size() >= 5 && legacy.compare(legacy.size() - 5, 5, L".json") == 0)
+                it.type = L"scene";
+        }
+    }
+    int laneMask = 0;
+    for (const auto& it : g_weItems) {
+        const std::wstring t = ToLower(it.type);
+        laneMask |= t == L"scene" ? 1 : (t == L"video" ? 2 : (t == L"web" ? 4 : 8));
+    }
+    int laneCount = 0;
+    for (int bit : {1, 2, 4, 8}) if (laneMask & bit) ++laneCount;
+    if (laneCount >= 4) {
+        kWeTileW = 124.f;
+        kWeTileH = kWeTileW * kWeTileAspect;
+        kWeLaneGap = 4.f;
+    } else {
+        kWeTileW = 154.f;
+        kWeTileH = 99.f;
+        kWeLaneGap = 30.f;
+    }
+    kWeLaneH = kWeHeadingH + kWeHeadingGap + kWeTileH + kWeTitleH + kWeLaneGap;
     std::sort(g_weItems.begin(), g_weItems.end(), [](const WeWallpaper& a, const WeWallpaper& b) { return _wcsicmp(a.title.c_str(), b.title.c_str()) < 0; });
 }
 
@@ -1165,6 +1540,150 @@ static ComPtr<ID2D1Bitmap> LoadThumb(const std::wstring& path, int tw, int th) {
     if (FAILED(conv->Initialize(clip.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) return out;
     g_rt->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &out);
     return out;
+}
+
+// Wallpaper previews are much larger than the cells that display them.  Decode the
+// cells' small previews on a small background pool instead of inside a paint or wheel
+// event.  The UI thread only uploads the finished PBGRA pixels to the render target.
+struct WeDecodedThumb {
+    int w = 0, h = 0;
+    std::vector<BYTE> pixels;
+};
+struct WeThumbJob {
+    std::wstring path;
+    int w = 0, h = 0;
+    bool urgent = false;
+};
+struct WeThumbDone {
+    std::wstring path;
+    int w = 0, h = 0;
+    std::shared_ptr<const WeDecodedThumb> data;
+};
+struct WeThumbState {
+    std::mutex lock;
+    std::condition_variable wake;
+    std::vector<WeThumbJob> jobs;
+    std::vector<WeThumbDone> done;
+    bool started = false;
+};
+static WeThumbState* g_weThumbs = nullptr;
+static std::atomic<bool> g_weThumbNotify{false};
+
+static void WeThumbWorker(WeThumbState* st) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+    ComPtr<IWICImagingFactory> fac;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    for (;;) {
+        WeThumbJob job;
+        {
+            std::unique_lock<std::mutex> guard(st->lock);
+            st->wake.wait(guard, [st] { return !st->jobs.empty(); });
+            size_t pick = 0;
+            for (size_t i = 0; i < st->jobs.size(); ++i) {
+                if (st->jobs[i].urgent) { pick = i; break; }
+            }
+            job = std::move(st->jobs[pick]);
+            st->jobs.erase(st->jobs.begin() + (ptrdiff_t)pick);
+        }
+        std::shared_ptr<WeDecodedThumb> out;
+        if (fac && !job.path.empty() && job.w > 0 && job.h > 0) {
+            ComPtr<IWICBitmapDecoder> dec;
+            ComPtr<IWICBitmapFrameDecode> fr;
+            UINT sw = 0, sh = 0;
+            if (SUCCEEDED(fac->CreateDecoderFromFilename(job.path.c_str(), nullptr, GENERIC_READ,
+                                                          WICDecodeMetadataCacheOnDemand, &dec)) &&
+                SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(fr->GetSize(&sw, &sh)) && sw && sh) {
+                double k = (double)job.w / (double)sw;
+                const double k2 = (double)job.h / (double)sh;
+                if (k2 > k) k = k2;
+                UINT scw = (UINT)(sw * k + 0.5), sch = (UINT)(sh * k + 0.5);
+                if (scw < (UINT)job.w) scw = (UINT)job.w;
+                if (sch < (UINT)job.h) sch = (UINT)job.h;
+                ComPtr<IWICBitmapScaler> sc;
+                ComPtr<IWICBitmapClipper> clip;
+                ComPtr<IWICFormatConverter> conv;
+                const WICRect rc{(int)((scw - (UINT)job.w) / 2), (int)((sch - (UINT)job.h) / 2), job.w, job.h};
+                if (SUCCEEDED(fac->CreateBitmapScaler(&sc)) &&
+                    SUCCEEDED(sc->Initialize(fr.Get(), scw, sch, WICBitmapInterpolationModeFant)) &&
+                    SUCCEEDED(fac->CreateBitmapClipper(&clip)) && SUCCEEDED(clip->Initialize(sc.Get(), &rc)) &&
+                    SUCCEEDED(fac->CreateFormatConverter(&conv)) &&
+                    SUCCEEDED(conv->Initialize(clip.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                               nullptr, 0, WICBitmapPaletteTypeCustom))) {
+                    auto image = std::make_shared<WeDecodedThumb>();
+                    const UINT stride = (UINT)job.w * 4;
+                    image->pixels.resize((size_t)stride * (size_t)job.h);
+                    if (SUCCEEDED(conv->CopyPixels(nullptr, stride, (UINT)image->pixels.size(), image->pixels.data()))) {
+                        image->w = job.w; image->h = job.h;
+                        out = std::move(image);
+                    }
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> guard(st->lock);
+            st->done.push_back({job.path, job.w, job.h, out});
+        }
+        if (!g_weThumbNotify.exchange(true) && g_hwnd) PostMessageW(g_hwnd, WM_APP + 22, 0, 0);
+    }
+}
+
+static void RequestWeThumb(const std::wstring& path, int tw, int th, bool urgent) {
+    if (path.empty() || tw <= 0 || th <= 0) return;
+    if (!g_weThumbs) g_weThumbs = new WeThumbState();
+    WeThumbState& st = *g_weThumbs;
+    std::lock_guard<std::mutex> guard(st.lock);
+    for (const auto& d : st.done) if (d.w == tw && d.h == th && d.path == path) return;
+    for (auto& j : st.jobs) {
+        if (j.w == tw && j.h == th && j.path == path) {
+            if (urgent && !j.urgent) { j.urgent = true; st.wake.notify_one(); }
+            return;
+        }
+    }
+    st.jobs.push_back({path, tw, th, urgent});
+    if (!st.started) {
+        st.started = true;
+        const unsigned hc = std::thread::hardware_concurrency();
+        const int workerCount = std::max(2, std::min(6, (int)hc));
+        for (int i = 0; i < workerCount; ++i) std::thread(WeThumbWorker, &st).detach();
+    }
+    st.wake.notify_one();
+}
+
+static std::shared_ptr<const WeDecodedThumb> TakeWeThumb(const std::wstring& path, int tw, int th, bool& finished) {
+    finished = false;
+    if (!g_weThumbs) return nullptr;
+    WeThumbState& st = *g_weThumbs;
+    std::lock_guard<std::mutex> guard(st.lock);
+    for (size_t i = 0; i < st.done.size(); ++i) {
+        if (st.done[i].w == tw && st.done[i].h == th && st.done[i].path == path) {
+            auto image = st.done[i].data;
+            st.done[i] = std::move(st.done.back());
+            st.done.pop_back();
+            finished = true;
+            return image;
+        }
+    }
+    return nullptr;
+}
+
+// Start warming the grid as soon as the settings window is created, rather than
+// waiting for a scroll to ask for the cells.  The final row is queued as urgent first:
+// the first paint promotes the initially visible rows to urgent too, and if those top
+// rows arrived first they would overtake the bottom row and delay it until last.
+static void PreloadWeThumbnails() {
+    if (g_offscreenShot || g_weItems.empty()) return;
+    int tw = 0, th = 0;
+    WeThumbTargetSize(tw, th);
+    const int total = (int)g_weItems.size();
+    const int tail = std::max(0, total - 4);
+    for (int i = tail; i < total; ++i) {
+        const auto& item = g_weItems[i];
+        if (!item.preview.empty()) RequestWeThumb(item.preview, tw, th, true);
+    }
+    for (int i = 0; i < tail; ++i) {
+        const auto& item = g_weItems[i];
+        if (!item.preview.empty()) RequestWeThumb(item.preview, tw, th, false);
+    }
 }
 
 // ---- sidebar icons: macOS 26 artwork from zagnut531/macOS-26-Icons, embedded at native 28 px.
@@ -1241,7 +1760,7 @@ static std::vector<Row> BuildRows(int page) {
         button(54, 6, L"恢复默认字体", L"Use default fonts");
     } else if (page == 5) {
         {
-            Row r; r.type = 7; r.uid = 47; r.label = L(L"Version", L"Version"); r.hint = L"v1.0"; v.push_back(r);
+            Row r; r.type = 7; r.uid = 47; r.label = L(L"Version", L"Version"); r.hint = L"v1.0.1"; v.push_back(r);
         }
         {
             Row r; r.type = 4; r.uid = 50; r.action = 8;
@@ -1414,9 +1933,11 @@ static void DoAction(int action) {
     switch (action) {
     case 1: {
         g_cfg = Config();
-        g_searchWhiteMask = 66;
+        g_searchWhiteMask = kSearchWhiteMaskDefault;
         g_pg = PopupGlassParams();
         g_pgDirty = true;
+        g_sbg = SidebarGlassDefaults();
+        g_sbgDirty = true;
         g_langIdx = 0;
         g_langId = LanguageOf(g_cfg);
         g_langOpen = false;
@@ -1740,7 +2261,7 @@ static void PositionGlisseOverlay() {
     const int x = (int)lround(kSideW * g_scale);
     const int w = rc.right - x;
     const int h = rc.bottom;
-    bool show = g_wvReady && IsGlissePage(g_page) && !IsIconic(g_hwnd) && IsWindowVisible(g_hwnd) && w > 0 && h > 0;
+    bool show = g_wvReady && IsGlissePage(g_page) && !g_lockPreviewFull && !IsIconic(g_hwnd) && IsWindowVisible(g_hwnd) && w > 0 && h > 0;
     if (g_wvController) {
         RECT b{0, 0, w > 0 ? w : 1, h > 0 ? h : 1};
         g_wvController->put_Bounds(b);
@@ -1844,12 +2365,15 @@ static void InitGlisseWebView(HINSTANCE hInst) {
 // Rasterises the liquid-glass search capsule from the light-mode [fg_*] material in
 // LiquidGlass.ini (same SDF edge-ring optics as the lock-screen password field).
 static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg = -1);
+static bool CaptureSearchBackdrop(const D2D1_RECT_F& sr);
 // Fixed-preset liquid glass for settings controls (buttons, sliders, switches).
 // kind: 0 frosted face, 1 pressed clear lens, 2 accent rail, 3 neutral rail.
 static bool DrawLiquidControl(const D2D1_RECT_F& rc, int kind, bool hot, bool pressed);
 
 static D2D1_RECT_F SearchFieldRect(const D2D1_RECT_F& gp) {
-    const float srTop = gp.top + 44.f, srH = 30.f;
+    // There is no inset card anymore, but keep the capsule at its original comfortable
+    // title-bar offset; navigation rows below move by the same amount.
+    const float srTop = gp.top + 52.f, srH = 30.f;
     return D2D1::RectF(gp.left + 11.f, srTop, gp.right - 11.f, srTop + srH);
 }
 
@@ -1910,8 +2434,10 @@ static void PaintSearchPopup(const D2D1_RECT_F& sr) {
     g_searchVisibleRows = shown;
     g_searchTotalRows = total;
     g_searchMaxScroll = total > shown ? total - shown : 0;
-    if (g_searchScroll > g_searchMaxScroll) g_searchScroll = g_searchMaxScroll;
-    if (g_searchScroll < 0) g_searchScroll = 0;
+    ClampSmoothScroll(g_searchSmooth, (float)g_searchMaxScroll * itemH);
+    const float searchPos = g_searchSmooth.pos;
+    const int firstSearchRow = (std::min)(total, (int)floorf(searchPos / itemH));
+    g_searchScroll = firstSearchRow;
 
     const D2D1_RECT_F rc = D2D1::RectF(l, t, l + w, t + h);
     g_searchMenuRect = rc;
@@ -1928,50 +2454,84 @@ static void PaintSearchPopup(const D2D1_RECT_F& sr) {
              l + 17, t, l + w - 12, t + h, Col(0.38f, 0.40f, 0.44f));
         return;
     }
-    for (int i = 0; i < shown; ++i) {
-        const int idx = g_searchScroll + i;
-        if (idx < 0 || idx >= total) break;
-        const SearchResult& res = results[idx];
-        const float iy = t + pad + itemH * i;
-        const D2D1_RECT_F ir = D2D1::RectF(l + pad, iy, l + w - pad, iy + itemH);
-        AddHit(H_SEARCHITEM, 0, idx, ir);
-        const bool hov = g_hover >= 0 && g_hover < (int)g_hitsPrev.size() &&
-                         g_hitsPrev[g_hover].kind == H_SEARCHITEM && g_hitsPrev[g_hover].arg == idx;
-        if (hov) FillMacRounded(ir.left, ir.top + 1.f, ir.right, ir.bottom - 1.f, 14.f,
-                                glass ? Col(1, 1, 1, 0.30f) : Col(0, 0, 0, 0.06f));
-        Text(g_tPopup.Get(), res.label, ir.left + 17.f, iy + 2.f, ir.right - 8.f, iy + 25.f, Col(0.11f, 0.11f, 0.12f));
-        Text(g_tSmall.Get(), res.category, ir.left + 17.f, iy + 23.f, ir.right - 8.f, iy + 42.f, Col(0.37f, 0.39f, 0.44f));
-    }
-    if (g_searchMaxScroll > 0) {
-        const float trackX = l + w - 8.f;
-        const float trackTop = t + pad + 2.f, trackBottom = t + h - pad - 2.f;
-        g_searchTrackTop = trackTop; g_searchTrackBottom = trackBottom;
-        const float trackH = trackBottom - trackTop;
-        FillRect(trackX, trackTop, trackX + 4.f, trackBottom, Col(0, 0, 0, 0.10f), 2.f);
-        float thumbH = trackH * (float)shown / (float)total;
-        if (thumbH < 18.f) thumbH = 18.f;
-        if (thumbH > trackH) thumbH = trackH;
-        const float ty = trackTop + (trackH - thumbH) * (float)g_searchScroll / (float)g_searchMaxScroll;
-        FillRect(trackX, ty, trackX + 4.f, ty + thumbH, Col(0.30f, 0.32f, 0.37f, 0.55f), 2.f);
-        AddHit(H_SEARCHSCROLL, 0, 0, D2D1::RectF(trackX - 4.f, trackTop, trackX + 8.f, trackBottom));
+    ComPtr<ID2D1Layer> listClip;
+    if (PushRoundedClip(rc, radius, listClip)) {
+        const float frac = searchPos - (float)firstSearchRow * itemH;
+        for (int r = 0; ; ++r) {
+            const int idx = firstSearchRow + r;
+            if (idx < 0 || idx >= total) break;
+            const float iy = t + pad + itemH * (float)r - frac;
+            if (iy >= t + h) break;
+            const SearchResult& res = results[idx];
+            const D2D1_RECT_F ir = D2D1::RectF(l + pad, iy, l + w - pad, iy + itemH);
+            const bool hov = g_hover >= 0 && g_hover < (int)g_hitsPrev.size() &&
+                             g_hitsPrev[g_hover].kind == H_SEARCHITEM && g_hitsPrev[g_hover].arg == idx;
+            if (hov) FillMacRounded(ir.left, ir.top + 1.f, ir.right, ir.bottom - 1.f, 14.f,
+                                    glass ? Col(1, 1, 1, 0.30f) : Col(0, 0, 0, 0.06f));
+            Text(g_tPopup.Get(), res.label, ir.left + 17.f, iy + 2.f, ir.right - 8.f, iy + 25.f, Col(0.11f, 0.11f, 0.12f));
+            Text(g_tSmall.Get(), res.category, ir.left + 17.f, iy + 23.f, ir.right - 8.f, iy + 42.f, Col(0.37f, 0.39f, 0.44f));
+            const float hitT = std::max(iy, t + pad), hitB = std::min(iy + itemH, t + h - pad);
+            if (hitB > hitT) AddHit(H_SEARCHITEM, 0, idx, D2D1::RectF(l + pad, hitT, l + w - pad, hitB));
+        }
+        g_rt->PopLayer();
     }
 }
 
 static void PaintTrafficAndSidebar() {
     const D2D1_RECT_F gp = SidebarGlassRect();
 
-    // ---- floating glass card foreground.  The blurred snapshot of what is behind the
-    // card has already been drawn underneath; here we add the milky glass tint,
-    // top sheen and rim, then the traffic lights and navigation rows on top.
-    FillRect(gp.left, gp.top, gp.right, gp.bottom, Col(0.95f, 0.97f, 1.0f, 0.34f), kGlassRadius);
-    // soft top sheen, clipped by the rounded geometry (pure white on white, no square corner spill)
-    ComPtr<ID2D1Layer> sheenClip;
-    if (PushRoundedClip(gp, kGlassRadius, sheenClip)) {
-        FillRect(gp.left, gp.top, gp.right, gp.top + 96.f, Col(1.0f, 1.0f, 1.0f, 0.11f));
-        g_rt->PopLayer();
+    // Left sidebar: independent liquid glass using the menu optics over the page-only
+    // snapshot.  The pre-pass and failure paths retain the original flat material.
+    const bool sidebarGlass = !g_bgOnly && DrawSidebarLiquidGlass(gp, kGlassRadius);
+    if (!sidebarGlass) {
+        FillRect(gp.left, gp.top, gp.right, gp.bottom, Col(0.95f, 0.97f, 1.0f, 0.34f), kGlassRadius);
+        ComPtr<ID2D1Layer> sheenClip;
+        if (PushRoundedClip(gp, kGlassRadius, sheenClip)) {
+            FillRect(gp.left, gp.top, gp.right, gp.top + 96.f, Col(1.0f, 1.0f, 1.0f, 0.11f));
+            g_rt->PopLayer();
+        }
+        StrokeRect(gp.left + 0.5f, gp.top + 0.5f, gp.right - 0.5f, gp.bottom - 0.5f, Col(1.0f, 1.0f, 1.0f, 0.72f), kGlassRadius - 0.5f, 1.2f);
+        StrokeRect(gp.left, gp.top, gp.right, gp.bottom, Col(0.0f, 0.0f, 0.0f, 0.10f), kGlassRadius, 1.0f);
     }
-    StrokeRect(gp.left + 0.5f, gp.top + 0.5f, gp.right - 0.5f, gp.bottom - 0.5f, Col(1.0f, 1.0f, 1.0f, 0.72f), kGlassRadius - 0.5f, 1.2f);
-    StrokeRect(gp.left, gp.top, gp.right, gp.bottom, Col(0.0f, 0.0f, 0.0f, 0.10f), kGlassRadius, 1.0f);
+
+    // ---- navigation rows.  Searching no longer filters the sidebar in place: matches are
+    // listed in the floating menu below the capsule, leaving the navigation intact.
+    const wchar_t* namesZh[4] = {L"锁屏壁纸", L"锁屏样式", L"字体", L"关于"};
+    const wchar_t* namesEn[4] = {L"Lock Screen Wallpaper", L"Lock Screen Style", L"Fonts", L"About"};
+    const int sidebarOrder[4] = {1, 0, 3, 5};
+    g_sidebarNavViewport = D2D1::RectF(gp.left + 1.f, gp.top + 96.f, gp.right - 1.f, gp.bottom - 8.f);
+    g_sidebarNavMaxScroll = std::max(0.f, 4.f * 44.f - (g_sidebarNavViewport.bottom - g_sidebarNavViewport.top));
+    g_sidebarNavMotion.logical = std::max(0.f, std::min(g_sidebarNavMaxScroll, g_sidebarNavMotion.logical));
+    float y = gp.top + 96.f - g_sidebarNavMotion.pos;
+    ComPtr<ID2D1Layer> navClip;
+    const bool navClipped = PushRoundedClip(gp, kGlassRadius, navClip);
+    for (int i = 0; i < 4; ++i) {
+        int pg = sidebarOrder[i];
+        // 40 px hit row; the rounded highlight inside it is 35 px tall.
+        D2D1_RECT_F r = D2D1::RectF(gp.left + 10.f, y, gp.right - 10.f, y + 40.f);
+        // The visible highlight is 5 px shorter than the 40 px hit row, centred vertically.
+        D2D1_RECT_F rh = D2D1::RectF(r.left, r.top + 2.5f, r.right, r.bottom - 2.5f);
+        bool hovered = g_hover >= 0 && g_hover < (int)g_hitsPrev.size() && g_hitsPrev[g_hover].kind == H_SIDEBAR && g_hitsPrev[g_hover].arg == pg;
+        if (g_page == pg) {
+            // Restored the brighter blue, in a generously rounded macOS-style shape.
+            FillMacRounded(rh.left, rh.top, rh.right, rh.bottom, 17.5f, Col(0.030f, 0.390f, 0.965f, 1.0f));
+        } else if (hovered) {
+            FillMacRounded(rh.left, rh.top, rh.right, rh.bottom, 17.5f, Col(0.15f, 0.17f, 0.22f, 0.060f));
+        }
+        // macOS-style leading icon column: identical 26 px slot (centred on the old 28 px box) and 40 px text inset on every row.
+        const float iconX = r.left + 7.f, iconY = r.top + 7.f;
+        if (ID2D1Bitmap* icon = SidebarIconForPage(pg)) {
+            g_rt->DrawBitmap(icon, D2D1::RectF(iconX, iconY, iconX + 26.f, iconY + 26.f), 1.0f,
+                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+        Text(g_page == pg ? g_tSideBold.Get() : g_tSide.Get(), L(namesZh[i], namesEn[i]), r.left + 40.f, r.top, r.right - 6.f, r.bottom,
+             g_page == pg ? Col(1.0f, 1.0f, 1.0f, 0.99f) : Col(0.11f, 0.11f, 0.12f));
+        D2D1_RECT_F vr = D2D1::RectF(std::max(r.left, g_sidebarNavViewport.left), std::max(r.top, g_sidebarNavViewport.top),
+                                    std::min(r.right, g_sidebarNavViewport.right), std::min(r.bottom, g_sidebarNavViewport.bottom));
+        if (vr.right > vr.left && vr.bottom > vr.top) AddHit(H_SIDEBAR, 0, pg, vr);
+        y += 44.f;
+    }
+    if (navClipped) g_rt->PopLayer();
 
     // ---- traffic lights: vector rendition of the macOS 26 (Tahoe) icons from
     // aw3r1se/macOS-traffic-lights (MIT).  The SVGs are 14 px on a 28-unit viewBox,
@@ -1997,7 +2557,11 @@ static void PaintTrafficAndSidebar() {
         bool pressed = g_tlDown == i && hovered;
         const TlStyle* st = &kDefault[i];
         bool glyph = false;
-        if (!winActive && !hovered) {
+        if (i == 2) {
+            // The zoom / full-screen control is intentionally disabled: always
+            // keep its neutral grey appearance, regardless of focus or hover.
+            st = &kInactive;
+        } else if (!winActive && !hovered) {
             st = &kInactive;
         } else if (pressed) {
             st = &kPressed[i];
@@ -2038,43 +2602,17 @@ static void PaintTrafficAndSidebar() {
                 }
             }
         }
-        AddHit(H_TRAFFIC, 0, i, D2D1::RectF(cx - 9, cy - 9, cx + 9, cy + 9));
+        if (i < 2) AddHit(H_TRAFFIC, 0, i, D2D1::RectF(cx - 9, cy - 9, cx + 9, cy + 9));
     }
 
-    // ---- search capsule: borderless Liquid-Glass pill, independent sg_* material.
-    PaintSearchField(true);
-
-    // ---- navigation rows.  Searching no longer filters the sidebar in place: matches are
-    // listed in the floating menu below the capsule, leaving the navigation intact.
-    const wchar_t* namesZh[4] = {L"锁屏壁纸", L"锁屏样式", L"字体", L"关于"};
-    const wchar_t* namesEn[4] = {L"Lock Screen Wallpaper", L"Lock Screen Style", L"Fonts", L"About"};
-    const int sidebarOrder[4] = {1, 0, 3, 5};
-    float y = gp.top + 88.f;
-    for (int i = 0; i < 4; ++i) {
-        int pg = sidebarOrder[i];
-        // 40 px hit row; the rounded highlight inside it is 35 px tall.
-        D2D1_RECT_F r = D2D1::RectF(gp.left + 10.f, y, gp.right - 10.f, y + 40.f);
-        // The visible highlight is 5 px shorter than the 40 px hit row, centred vertically.
-        D2D1_RECT_F rh = D2D1::RectF(r.left, r.top + 2.5f, r.right, r.bottom - 2.5f);
-        bool hovered = g_hover >= 0 && g_hover < (int)g_hitsPrev.size() && g_hitsPrev[g_hover].kind == H_SIDEBAR && g_hitsPrev[g_hover].arg == pg;
-        if (g_page == pg) {
-            // Restored the brighter blue, in a generously rounded macOS-style shape.
-            FillMacRounded(rh.left, rh.top, rh.right, rh.bottom, 17.5f, Col(0.030f, 0.390f, 0.965f, 1.0f));
-        } else if (hovered) {
-            FillMacRounded(rh.left, rh.top, rh.right, rh.bottom, 17.5f, Col(0.15f, 0.17f, 0.22f, 0.060f));
-        }
-        // macOS-style leading icon column: identical 26 px slot (centred on the old 28 px box) and 40 px text inset on every row.
-        const float iconX = r.left + 7.f, iconY = r.top + 7.f;
-        if (ID2D1Bitmap* icon = SidebarIconForPage(pg)) {
-            g_rt->DrawBitmap(icon, D2D1::RectF(iconX, iconY, iconX + 26.f, iconY + 26.f), 1.0f,
-                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        }
-        Text(g_page == pg ? g_tSideBold.Get() : g_tSide.Get(), L(namesZh[i], namesEn[i]), r.left + 40.f, r.top, r.right - 6.f, r.bottom,
-             g_page == pg ? Col(1.0f, 1.0f, 1.0f, 0.99f) : Col(0.11f, 0.11f, 0.12f));
-        AddHit(H_SIDEBAR, 0, pg, r);
-        y += 44.f;
+    // The capsule is the top foreground layer. Rows remain visible underneath it and
+    // continue into the upper glass instead of ending at an artificial white cut-off.
+    if (!g_bgOnly) {
+        const D2D1_RECT_F sr = SearchFieldRect(gp);
+        CaptureSearchBackdrop(sr);
+        PaintSearchField(true);
+        PaintSearchPopup(sr);
     }
-    if (!g_bgOnly) PaintSearchPopup(SearchFieldRect(gp));
 }
 
 // ------------------------------------------------------------------ lock screen wallpaper page
@@ -2190,97 +2728,162 @@ static std::wstring FitWallpaperTitle(const std::wstring& text, float maxW) {
 static void PaintWeGrid(float cx, float cw, float y0) {
     const float accent[3] = {0.04f, 0.52f, 1.0f};
     LoadWeWallpapers();
-    Text(g_tSideBold.Get(), L"Wallpaper Engine", cx, y0, cx + 320, y0 + 26, Col(0.11f, 0.11f, 0.12f));
-    {
-        D2D1_RECT_F sr = D2D1::RectF(cx, y0 + 30.f, cx + cw, y0 + 62.f);
-        FillRect(sr.left, sr.top, sr.right, sr.bottom, Col(0.957f, 0.957f, 0.965f), 10.f);
-        bool searchFocus = g_focusId == 80;
-        if (searchFocus) StrokeRect(sr.left, sr.top, sr.right, sr.bottom, Col(accent[0], accent[1], accent[2]), 10.f, 2.f);
-        if (g_weQuery.empty() && !searchFocus) {
-            Text(g_tLabel.Get(), L(L"搜索壁纸…", L"Search wallpapers…"), sr.left + 16, sr.top, sr.right - 14, sr.bottom, Col(0.58f, 0.58f, 0.61f));
-        } else {
-            std::wstring shown = g_weQuery + (searchFocus ? L"|" : L"");
-            g_rt->PushAxisAlignedClip(D2D1::RectF(sr.left + 6, sr.top + 2, sr.right - 6, sr.bottom - 2), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            Text(g_tLabel.Get(), shown, sr.left + 16, sr.top, sr.right - 14, sr.bottom, Col(0.11f, 0.11f, 0.12f));
-            g_rt->PopAxisAlignedClip();
-        }
-        AddHit(H_TEXT, 80, 0, sr, &g_weQuery);
-    }
-    const float gridTop = y0 + 72.f;
-    std::vector<int> view;
-    {
-        std::wstring q = ToLower(g_weQuery);
-        for (int i = 0; i < (int)g_weItems.size(); ++i)
-            if (q.empty() || ToLower(g_weItems[i].title).find(q) != std::wstring::npos) view.push_back(i);
-    }
-    const float gridBottom = g_layoutH - 34.f - 34.f - 6.f;
+    const float gridTop = y0;
+    const float gridBottom = g_layoutH - kGlassBottomGap;
     g_weListRect = D2D1::RectF(cx, gridTop, cx + cw, gridBottom);
-    const int cols = 4;
-    const float gapX = 12.f, gapY = 14.f;
-    const float usable = cw - 12.f;                     // gutter for the scrollbar
-    const float cellW = (usable - gapX * (cols - 1)) / cols;
-    const float thumbH = cellW * 0.5625f;
-    const float titleH = 22.f;
-    const float cellH = thumbH + titleH + gapY;
-    int rowsVisible = (int)((gridBottom - gridTop + gapY) / cellH);
-    if (rowsVisible < 1) rowsVisible = 1;
-    int total = (int)view.size();
-    int totalRows = (total + cols - 1) / cols;
-    g_weMaxScroll = totalRows > rowsVisible ? totalRows - rowsVisible : 0;
-    if (g_weScroll > g_weMaxScroll) g_weScroll = g_weMaxScroll;
-    if (g_weScroll < 0) g_weScroll = 0;
+    const float viewLeft = SidebarGlassRect().left;       // cards may travel underneath the glass
+    const float viewRight = cx + cw;
+    const float sidebarRight = SidebarGlassRect().right;
+    g_weRowStep = kWeTileW + kWeGapX;
+
+    struct WeLane {
+        std::wstring title;
+        std::vector<int> items;
+        float maxPx = 0.f;
+    };
+    WeLane lanes[4];
+    std::wstring q = ToLower(g_weQuery);
+    int total = 0;
+    for (int i = 0; i < (int)g_weItems.size(); ++i) {
+        const WeWallpaper& item = g_weItems[i];
+        if (!q.empty() && ToLower(item.title).find(q) == std::wstring::npos) continue;
+        const std::wstring type = ToLower(item.type);
+        const int lane = type == L"scene" ? 0 : (type == L"video" ? 1 : (type == L"web" ? 2 : 3));
+        lanes[lane].items.push_back(i);
+        ++total;
+    }
+    static const wchar_t* laneZh[4] = {L"场景", L"视频", L"网页", L"其他"};
+    static const wchar_t* laneEn[4] = {L"Scenes", L"Videos", L"Web", L"Other"};
+    float furthest = 0.f;
+    for (int k = 0; k < 4; ++k) {
+        if (lanes[k].items.empty()) continue;
+        lanes[k].title = L(laneZh[k], laneEn[k]);
+        const float n = (float)lanes[k].items.size();
+        const float totalW = n * kWeTileW + (n - 1.f) * kWeGapX;
+        lanes[k].maxPx = std::max(0.f, totalW - cw);
+        furthest = std::max(furthest, lanes[k].maxPx);
+    }
+    g_weMaxScroll = (int)ceilf(furthest);
+    for (int k = 0; k < 4; ++k) {
+        g_weLaneMaxScroll[k] = lanes[k].maxPx;
+        g_weLaneWheelRect[k] = D2D1::RectF(0, 0, 0, 0);
+        ClampSmoothScroll(g_weSmooth[k], lanes[k].maxPx);
+    }
+    const float wePos = 0.f;   // legacy scrollbar hint only; drawing uses each shelf's position
+    g_weScroll = (std::min)(std::max(0, total), (int)floorf(wePos / g_weRowStep));
+    g_weTrackTop = g_weTrackBottom = 0;
     g_weViewCount = total;
-    g_weVisibleRows = rowsVisible * cols;
+    g_weVisibleRows = 4;
     if (total == 0) {
         std::wstring msg = UiWeDir().empty() ? L(L"没有找到 Wallpaper Engine，请在关于中填写安装目录", L"Wallpaper Engine not found — fill in the folder in About")
             : (g_weItems.empty() ? L(L"没有找到壁纸项目", L"No wallpapers found") : L(L"没有匹配的壁纸", L"No matching wallpapers"));
         Text(g_tLabel.Get(), msg, cx + 6, gridTop + 6, cx + cw, gridTop + 36, Col(0.55f, 0.55f, 0.58f));
         return;
     }
-    for (int r = 0; r < rowsVisible; ++r) {
-        for (int c = 0; c < cols; ++c) {
-            int slot = (g_weScroll + r) * cols + c;
-            if (slot >= total) break;
-            int idx = view[slot];
+    int thumbTw = 0, thumbTh = 0;
+    WeThumbTargetSize(thumbTw, thumbTh);
+    if (!g_offscreenShot) {
+        // Put every card currently visible in any lane (including the exposed strip
+        // beside the sidebar) at the head of the queue.
+        for (int k = 0; k < 4; ++k) {
+            if (lanes[k].items.empty()) continue;
+            const float lanePos = g_weSmooth[k].pos;
+            for (int j = 0; j < (int)lanes[k].items.size(); ++j) {
+                const float x0 = cx + j * g_weRowStep - lanePos;
+                if (x0 >= viewRight) break;
+                if (x0 + kWeTileW <= viewLeft) continue;
+                const auto& item = g_weItems[lanes[k].items[j]];
+                if (!item.thumb && !item.thumbFailed && !item.preview.empty())
+                    RequestWeThumb(item.preview, thumbTw, thumbTh, true);
+            }
+        }
+        // Warm the rest while the user reads or scrolls.  Later paints promote newly
+        // visible cards above, so sliding sideways never waits for the whole library.
+        for (const auto& item : g_weItems) {
+            if (!item.thumb && !item.thumbFailed && !item.preview.empty())
+                RequestWeThumb(item.preview, thumbTw, thumbTh, false);
+        }
+    }
+    if (g_weSuppressGridPaint) return;
+    ComPtr<ID2D1Layer> gridClipLayer;
+    const D2D1_RECT_F gridClip = D2D1::RectF(viewLeft, gridTop, viewRight, gridBottom);
+    const bool gridClipIsLayer = PushRoundedClip(gridClip, 12.f, gridClipLayer);
+    if (!gridClipIsLayer) g_rt->PushAxisAlignedClip(gridClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    int laneSlot = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (lanes[k].items.empty()) continue;
+        const float laneTop = gridTop + laneSlot * kWeLaneH;
+        ++laneSlot;
+        g_weLaneWheelRect[k] = D2D1::RectF(cx, laneTop, viewRight, std::min(gridBottom, laneTop + kWeLaneH));
+        Text(g_tSideBold.Get(), lanes[k].title.c_str(), cx, laneTop, viewRight, laneTop + kWeHeadingH,
+             Col(0.11f, 0.11f, 0.12f));
+        const float y0c = laneTop + kWeHeadingH + kWeHeadingGap;
+        const float lanePos = g_weSmooth[k].pos;
+        for (int j = 0; j < (int)lanes[k].items.size(); ++j) {
+            const int idx = lanes[k].items[j];
             WeWallpaper& it = g_weItems[idx];
-            float x0 = cx + c * (cellW + gapX), y0c = gridTop + r * cellH;
-            D2D1_RECT_F tr = D2D1::RectF(x0, y0c, x0 + cellW, y0c + thumbH);
+            const float x0 = cx + j * g_weRowStep - lanePos;
+            if (x0 >= viewRight) break;
+            if (x0 + kWeTileW <= viewLeft) continue;
+            D2D1_RECT_F tr = D2D1::RectF(x0, y0c, x0 + kWeTileW, y0c + kWeTileH);
             bool sel = !g_cfg.we_item.empty() && _wcsicmp(g_cfg.we_item.c_str(), it.dir.c_str()) == 0;
             if (!it.thumbTried) {
                 it.thumbTried = true;
-                it.thumb = LoadThumb(it.preview, (int)(cellW * 1.3f), (int)(thumbH * 1.3f));
+                if (g_offscreenShot) it.thumb = LoadThumb(it.preview, thumbTw, thumbTh);
+                else if (!it.preview.empty()) RequestWeThumb(it.preview, thumbTw, thumbTh, true);
+                else it.thumbFailed = true;
+            }
+            if (!it.thumb && !it.thumbFailed && !g_offscreenShot) {
+                bool finished = false;
+                auto decoded = TakeWeThumb(it.preview, thumbTw, thumbTh, finished);
+                if (finished) {
+                    if (decoded && decoded->w == thumbTw && decoded->h == thumbTh && g_wic) {
+                        ComPtr<IWICBitmap> wb;
+                        const UINT stride = (UINT)decoded->w * 4;
+                        if (SUCCEEDED(g_wic->CreateBitmapFromMemory((UINT)decoded->w, (UINT)decoded->h,
+                                GUID_WICPixelFormat32bppPBGRA, stride, (UINT)decoded->pixels.size(),
+                                const_cast<BYTE*>(decoded->pixels.data()), &wb))) {
+                            g_rt->CreateBitmapFromWicBitmap(wb.Get(), nullptr, &it.thumb);
+                        }
+                    }
+                    if (!it.thumb) it.thumbFailed = true;
+                }
+            }
+            if (!it.thumb && !it.thumbFailed && !g_offscreenShot) {
+                // A cell that is already visible must never wait for a background handoff:
+                // upload its preloaded result above, or decode it in this very frame.
+                it.thumb = LoadThumb(it.preview, thumbTw, thumbTh);
+                if (!it.thumb) it.thumbFailed = true;
             }
             if (it.thumb) {
-                WpPushRound(tr.left, tr.top, tr.right, tr.bottom, 8.f);
+                // Round the visible cut edge too when a shelf continues past the right side.
+                const float shownRight = std::min(tr.right, viewRight);
+                const float tileRadius = std::min(8.f, std::max(0.f, shownRight - tr.left) * 0.5f);
+                WpPushRound(tr.left, tr.top, shownRight, tr.bottom, tileRadius);
                 g_rt->DrawBitmap(it.thumb.Get(), tr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 g_rt->PopLayer();
             } else {
-                FillRect(tr.left, tr.top, tr.right, tr.bottom, Col(0.90f, 0.91f, 0.93f), 8.f);
+                const float shownRight = std::min(tr.right, viewRight);
+                FillRect(tr.left, tr.top, shownRight, tr.bottom, Col(0.90f, 0.91f, 0.93f), 8.f);
             }
-            if (sel) StrokeRect(tr.left, tr.top, tr.right, tr.bottom, Col(accent[0], accent[1], accent[2]), 8.f, 2.5f);
+            if (sel) StrokeRect(tr.left, tr.top, std::min(tr.right, viewRight), tr.bottom, Col(accent[0], accent[1], accent[2]), 8.f, 2.5f);
 
-            std::wstring titleShown = FitWallpaperTitle(it.title, cellW - 6.0f);
-            Text(g_tCenter.Get(), titleShown, x0 + 3, y0c + thumbH + 2, x0 + cellW - 3, y0c + thumbH + 2 + titleH, sel ? Col(accent[0], accent[1], accent[2]) : Col(0.13f, 0.13f, 0.15f));
-            AddHit(H_WEITEM, 800, idx, D2D1::RectF(x0, y0c, x0 + cellW, y0c + thumbH + titleH));
+            std::wstring titleShown = FitWallpaperTitle(it.title, kWeTileW - 6.0f);
+            Text(g_tSmall.Get(), titleShown, x0 + 3, y0c + kWeTileH + 1, x0 + kWeTileW - 3, y0c + kWeTileH + 1 + kWeTitleH,
+                 sel ? Col(accent[0], accent[1], accent[2]) : Col(0.13f, 0.13f, 0.15f));
+            // Only the exposed part of a card is clickable.  The glass sidebar keeps
+            // ownership of its own surface, including its otherwise empty lower half.
+            const float hitL = std::max(x0, sidebarRight), hitR = std::min(x0 + kWeTileW, viewRight);
+            const float hitT = std::max(y0c, gridTop), hitB = std::min(y0c + kWeTileH + 1 + kWeTitleH, gridBottom);
+            if (hitR > hitL + 0.5f && hitB > hitT + 0.5f)
+                AddHit(H_WEITEM, 800, idx, D2D1_RECT_F(hitL, hitT, hitR, hitB));
         }
     }
-    if (totalRows > rowsVisible) {
-        float trackX = cx + cw - 6.f, trackH = gridBottom - gridTop - 30.f;
-        g_weTrackTop = gridTop;
-        g_weTrackBottom = gridTop + trackH;
-        FillRect(trackX, g_weTrackTop, trackX + 4, g_weTrackBottom, Col(0, 0, 0, 0.07f), 2.f);
-        float thumbHt = trackH * (float)rowsVisible / (float)totalRows;
-        if (thumbHt < 18) thumbHt = 18;
-        float ty = g_weTrackTop + (trackH - thumbHt) * (float)g_weScroll / (float)(g_weMaxScroll ? g_weMaxScroll : 1);
-        FillRect(trackX, ty, trackX + 4, ty + thumbHt, Col(0.55f, 0.55f, 0.6f, 0.9f), 2.f);
-        AddHit(H_WESCROLL, 801, 0, D2D1::RectF(trackX - 5, g_weTrackTop, trackX + 9, g_weTrackBottom));
-    } else {
-        g_weTrackTop = g_weTrackBottom = 0;
-    }
+    if (gridClipIsLayer) g_rt->PopLayer();
+    else g_rt->PopAxisAlignedClip();
 }
-
 static void PaintWallpaperPage(float cx, float cw) {
-    const float top = 88.f;
+    const float top = kTitleH + 10.f;
     const float cardH = 152.f;
     const float accent[3] = {0.04f, 0.52f, 1.0f};
 
@@ -2299,7 +2902,7 @@ static void PaintWallpaperPage(float cx, float cw) {
     }
     // Keep the preview vertically centred on the right-hand label group (centre y=164):
     // the extra height grows symmetrically above and below rather than only downward.
-    const float pvH = 123.f, pvW = 204.25f, pvX = cx, pvY = 164.f - pvH / 2.f;
+    const float pvH = 123.f, pvW = 204.25f, pvX = cx, pvY = top + 76.f - pvH / 2.f;
     if (g_wpPreviewKey != src) {
         g_wpPreviewKey = src;
         g_wpPreview = src.empty() ? nullptr : LoadThumb(src, 392, 224);
@@ -2339,8 +2942,14 @@ static void PaintWallpaperPage(float cx, float cw) {
         if (active) g_wpPopupAnchor = r;
     }
 
+    // Hairline between the preview/options block and the wallpaper shelves.  Same neutral
+    // tone as the settings row dividers; the shelf layout below stays unchanged.
+    const float dividerY = top + cardH + 6.f;
+    FillRect(cx, dividerY, cx + cw, dividerY + 1.f, Col(0.885f, 0.885f, 0.90f));
+
     if (g_cfg.bg_mode == L"we") {
-        PaintWeGrid(cx, cw, top + cardH + 18.f);
+        g_weBaseCx = cx; g_weBaseCw = cw; g_weBaseY = top + cardH + 18.f;
+        PaintWeGrid(cx, cw, g_weBaseY);
     } else if (g_cfg.bg_mode == L"image") {
         PaintWpTextField(cx, cw, top + cardH + 18.f, 22, L(L"图片路径", L"Picture path"), &g_cfg.image_path, L(L"例如 C:\\Pictures\\wall.jpg", L"e.g. C:\\Pictures\\wall.jpg"));
     } else if (g_cfg.bg_mode == L"color") {
@@ -2381,23 +2990,136 @@ static void PaintWallpaperPage(float cx, float cw) {
     }
 }
 
-// Standalone font preview box shown above the Fonts card: a small date line (text font)
-// and a large time line (clock font), centred, as in the macOS lock screen.
+// Fonts preview: a read-only crop of the real lock screen, rendered at native display
+// resolution from the current wallpaper still.  The date/clock use the same liquid-glass
+// renderer and Gaussian text treatment as the lock screen; the settings page only scales
+// and clips the finished frame to this card.
+static std::wstring FontPreviewTimeKey() {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t b[80];
+    if (g_cfg.show_seconds)
+        swprintf_s(b, L"%04u-%02u-%02u %02u:%02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    else
+        swprintf_s(b, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return b;
+}
+
 static void PaintFontPreview(float cx, float cw, float top, float h) {
-    FillRect(cx, top, cx + cw, top + h, Col(0.957f, 0.957f, 0.965f), 12.f);
-    std::wstring clockFam = g_cfg.clock_font.empty() ? DefaultClockFont() : g_cfg.clock_font;
-    std::wstring textFam = g_cfg.text_font.empty() ? DefaultTextFont() : g_cfg.text_font;
-    ComPtr<IDWriteTextFormat> fcDate, fcClock;
-    g_dw->CreateTextFormat(textFam.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.f, LanguageLocale(g_langId), &fcDate);
-    g_dw->CreateTextFormat(clockFam.c_str(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 62.f, LanguageLocale(g_langId), &fcClock);
-    if (fcDate) { fcDate->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); fcDate->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); fcDate->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); }
-    if (fcClock) { fcClock->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); fcClock->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); fcClock->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); }
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    std::wstring dateTxt = FormatDateAuto(g_cfg.date_format, st, g_langId);
-    std::wstring timeTxt = FormatTimePattern(st.wHour, st.wMinute, g_cfg.show_seconds ? (int)st.wSecond : -1, g_cfg.time_24h, g_langId);
-    Text(fcDate ? fcDate.Get() : g_tValue.Get(), dateTxt, cx, top + 20.f, cx + cw, top + 50.f, Col(0.11f, 0.11f, 0.12f));
-    Text(fcClock ? fcClock.Get() : g_tValue.Get(), timeTxt, cx, top + 22.f, cx + cw, top + h - 4.f, Col(0.11f, 0.11f, 0.12f));
+    const D2D1_RECT_F pr = D2D1::RectF(cx, top, cx + cw, top + h);
+    if (g_lockPreviewKind != 2) g_lockPreviewDirty = true;
+    const std::wstring timeKey = FontPreviewTimeKey();
+    if (timeKey != g_fontPreviewTimeKey) g_lockPreviewDirty = true;
+    if (!g_bgOnly && g_lockPreviewDirty && !ControlMotionActive() && (g_hwnd || g_offscreenShot)) {
+        RECT mon{};
+        int pw = 1920, ph = 1080;
+        if (GetPrimaryMonitorRect(&mon)) {
+            pw = mon.right - mon.left;
+            ph = mon.bottom - mon.top;
+        }
+        if (pw >= 64 && ph >= 64) {
+            // Use the real lock-screen renderer at the user's current font sizes, with the
+            // clock and date enlarged 2x for this preview frame only. Never save these
+            // overrides and never draw the power button in the preview.
+            LockPreviewSetMaterialMode(false);
+            Config previewCfg = g_cfg;
+            previewCfg.clock_scale *= 2.0f;
+            previewCfg.show_power = false;
+            const std::vector<unsigned char>* px = LockPreviewRender(previewCfg, g_langId, pw, ph);
+            if (px && px->size() == (size_t)pw * ph * 4) {
+                ComPtr<IWICBitmap> wb;
+                HRESULT hr = g_wic->CreateBitmapFromMemory((UINT)pw, (UINT)ph, GUID_WICPixelFormat32bppPBGRA,
+                    (UINT)pw * 4, (UINT)px->size(), const_cast<BYTE*>(px->data()), &wb);
+                ComPtr<ID2D1Bitmap> bmp;
+                if (SUCCEEDED(hr) && SUCCEEDED(g_rt->CreateBitmapFromWicBitmap(wb.Get(), nullptr, &bmp))) {
+                    g_lockPreviewWic = wb;
+                    g_lockPreviewBmp = bmp;
+                    g_lockPreviewDirty = false;
+                    g_lockPreviewKind = 2;
+                    g_fontPreviewTimeKey = timeKey;
+                    if (g_hwnd) KillTimer(g_hwnd, 1340);
+                }
+            }
+        }
+    }
+    if (g_lockPreviewDirty && g_hwnd && !ControlMotionActive()) SetTimer(g_hwnd, 1340, 75, nullptr);
+    if (g_lockPreviewBmp && g_lockPreviewKind == 2) {
+        const D2D1_SIZE_U ps = g_lockPreviewBmp->GetPixelSize();
+        const float sw = (float)ps.width, sh = (float)ps.height;
+        // Full width of the lock screen's upper band; for a portrait primary, keep the crop
+        // centred on the clock instead of stretching the picture.
+        float cropW = sw, cropH = sw * h / cw;
+        if (cropH > sh) { cropH = sh; cropW = cropH * cw / h; }
+        const float cropX = (sw - cropW) * 0.5f;
+        float cropY = (cropH < sh - 0.5f) ? floorf(sh * 0.190f - cropH * 0.5f) : 0.f;
+        if (cropY < 0.f) cropY = 0.f;
+        if (cropY > sh - cropH) cropY = sh - cropH;
+        const D2D1_RECT_F src = D2D1::RectF(cropX, cropY, cropX + cropW, cropY + cropH);
+        ComPtr<ID2D1Layer> clip;
+        if (PushRoundedClip(pr, 16.f, clip)) {
+            g_rt->DrawBitmap(g_lockPreviewBmp.Get(), pr, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src);
+            g_rt->PopLayer();
+        }
+    } else {
+        FillRect(cx, top, cx + cw, top + h, Col(0.075f, 0.090f, 0.115f), 16.f);
+        Text(g_tCenter.Get(), L(L"正在生成预览…", L"Rendering preview…"), cx, top, cx + cw, top + h,
+             Col(1.f, 1.f, 1.f, 0.72f));
+    }
+    StrokeRect(cx + 0.5f, top + 0.5f, cx + cw - 0.5f, top + h - 0.5f, Col(0, 0, 0, 0.10f), 16.f, 1.f);
+}
+
+// Lock Screen Style preview: ordinary lock-screen composition rendered read-only by the
+// product's own renderer, with the current style settings, wallpaper still, date/time,
+// avatar/name, password field and power controls. Nothing is enlarged or cropped.
+static void PaintStylePreview(float l, float t, float w, float h) {
+    const D2D1_RECT_F pr = D2D1::RectF(l, t, l + w, t + h);
+    g_lockPreviewRect = pr;
+    if (g_lockPreviewKind != 3) g_lockPreviewDirty = true;
+    const std::wstring timeKey = FontPreviewTimeKey();
+    if (timeKey != g_stylePreviewTimeKey) g_lockPreviewDirty = true;
+    if (!g_bgOnly && g_lockPreviewDirty && !ControlMotionActive() && (g_hwnd || g_offscreenShot)) {
+        RECT mon{};
+        int pw = 1920, ph = 1080;
+        if (GetPrimaryMonitorRect(&mon)) {
+            pw = mon.right - mon.left;
+            ph = mon.bottom - mon.top;
+        }
+        if (pw >= 64 && ph >= 64) {
+            LockPreviewSetStyleMode();
+            const std::vector<unsigned char>* px = LockPreviewRender(g_cfg, g_langId, pw, ph);
+            if (px && px->size() == (size_t)pw * ph * 4) {
+                ComPtr<IWICBitmap> wb;
+                HRESULT hr = g_wic->CreateBitmapFromMemory((UINT)pw, (UINT)ph, GUID_WICPixelFormat32bppPBGRA,
+                    (UINT)pw * 4, (UINT)px->size(), const_cast<BYTE*>(px->data()), &wb);
+                ComPtr<ID2D1Bitmap> bmp;
+                if (SUCCEEDED(hr) && SUCCEEDED(g_rt->CreateBitmapFromWicBitmap(wb.Get(), nullptr, &bmp))) {
+                    g_lockPreviewWic = wb;
+                    g_lockPreviewBmp = bmp;
+                    g_lockPreviewDirty = false;
+                    g_lockPreviewKind = 3;
+                    g_stylePreviewTimeKey = timeKey;
+                    if (g_hwnd) KillTimer(g_hwnd, 1340);
+                }
+            }
+        }
+    }
+    if (g_lockPreviewDirty && g_hwnd && !ControlMotionActive()) SetTimer(g_hwnd, 1340, 75, nullptr);
+    if (g_lockPreviewBmp && g_lockPreviewKind == 3) {
+        if (g_lockPreviewFull) {
+            g_rt->DrawBitmap(g_lockPreviewBmp.Get(), pr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            ComPtr<ID2D1Layer> clip;
+            if (PushRoundedClip(pr, 16.f, clip)) {
+                g_rt->DrawBitmap(g_lockPreviewBmp.Get(), pr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                g_rt->PopLayer();
+            }
+        }
+    } else {
+        FillRect(pr.left, pr.top, pr.right, pr.bottom, Col(0.075f, 0.090f, 0.115f), 16.f);
+        Text(g_tCenter.Get(), L(L"正在生成预览…", L"Rendering preview…"), pr.left, pr.top, pr.right, pr.bottom,
+             Col(1.f, 1.f, 1.f, 0.72f));
+    }
+    if (!g_lockPreviewFull)
+        StrokeRect(pr.left + 0.5f, pr.top + 0.5f, pr.right - 0.5f, pr.bottom - 0.5f, Col(0, 0, 0, 0.10f), 16.f, 1.f);
 }
 
 
@@ -2405,35 +3127,179 @@ static bool ControlHovered(int uid) {
     return g_hover >= 0 && g_hover < (int)g_hitsPrev.size() && g_hitsPrev[g_hover].uid == uid;
 }
 
+static void DrawPageTitle() {
+    const float cx = kSideW + 30.f;
+    const wchar_t* titlesZh[6] = {L"锁屏样式", L"锁屏壁纸", L"", L"字体", L"", L"关于"};
+    const wchar_t* titlesEn[6] = {L"Lock Screen Style", L"Lock Screen Wallpaper", L"", L"Fonts", L"", L"About"};
+    Text(g_tTitle.Get(), L(titlesZh[g_page], titlesEn[g_page]), cx, 0, g_layoutW - 30, 48, Col(0.11f, 0.11f, 0.12f));
+}
+
+
+// Formal settings only: flat colour, with the wider capsule and oval knob silhouette.
+// The knob glides between the two ends; the dev settings keep their own smaller switch.
+struct ToggleKnobMotion {
+    int uid;
+    float from;
+    float pos;
+    int target;
+    ULONGLONG startTick;
+};
+static std::vector<ToggleKnobMotion> g_toggleMotions;
+static constexpr UINT_PTR kToggleAnimTimer = 1342;
+static constexpr float kToggleWidth = 48.f, kToggleHeight = 22.f;
+// A toggle or slider is moving.  Those controls live in the right-hand page column,
+// so the sidebar and the app-backdrop snapshot used by its glass do not change.
+// Keep the last preview bitmap on screen during the interaction; render the new
+// preview once the control settles instead of blocking every animation frame with
+// a full-screen lock-screen render.
+static bool ControlMotionActive() { return !g_toggleMotions.empty() || g_dragUid >= 0; }
+
+static float ToggleKnobPosition(int uid, bool on) {
+    const int target = on ? 1 : 0;
+    for (const auto& m : g_toggleMotions) {
+        if (m.uid == uid && m.target == target) return m.pos;
+    }
+    return on ? 1.f : 0.f;
+}
+
+static void StartToggleMotion(int uid, bool oldOn, bool newOn) {
+    const int oldTarget = oldOn ? 1 : 0;
+    float from = oldOn ? 1.f : 0.f;
+    for (const auto& m : g_toggleMotions) {
+        if (m.uid == uid && m.target == oldTarget) {
+            from = m.pos;   // a second click catches the knob mid-flight
+            break;
+        }
+    }
+    g_toggleMotions.erase(std::remove_if(g_toggleMotions.begin(), g_toggleMotions.end(),
+        [uid](const ToggleKnobMotion& m) { return m.uid == uid; }), g_toggleMotions.end());
+    g_toggleMotions.push_back({uid, from, from, newOn ? 1 : 0, GetTickCount64()});
+    if (g_hwnd) {
+        KillTimer(g_hwnd, 1340);
+        // The animated knob is the only changing part of this frame.  Reuse the
+        // static sidebar/backdrop and keep the preview until the knob has landed.
+        g_scrollFastPaint = true;
+    }
+    if (g_hwnd) SetTimer(g_hwnd, kToggleAnimTimer, 10, nullptr);
+}
+
+static bool StepToggleMotions(ULONGLONG now) {
+    for (size_t i = 0; i < g_toggleMotions.size();) {
+        ToggleKnobMotion& m = g_toggleMotions[i];
+        float t = (float)(now - m.startTick) / 220.f;
+        if (t >= 1.f) {
+            m.pos = (float)m.target;
+            g_toggleMotions.erase(g_toggleMotions.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        if (t < 0.f) t = 0.f;
+        const float inv = 1.f - t;
+        const float eased = 1.f - inv * inv * inv;   // quick response, gentle landing
+        m.pos = m.from + ((float)m.target - m.from) * eased;
+        ++i;
+    }
+    return !g_toggleMotions.empty();
+}
+
+static void DrawSettingsToggle(const D2D1_RECT_F& r, int uid, bool on) {
+    const float w = r.right - r.left, h = r.bottom - r.top, rad = h * 0.5f;
+    const float progress = ToggleKnobPosition(uid, on);
+
+    // The original flat colours: a single solid track fill and a pure white knob.
+    // No gradient, rim stroke, highlight or drop shadow.
+    g_brush->SetColor(on ? Col(0.04f, 0.52f, 1.f) : Col(0.81f, 0.81f, 0.84f));
+    g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), g_brush.Get());
+
+    // Whole control scaled down slightly from 52 x 24 to 48 x 22, keeping
+    // the same proportions: pure white capsule knob 28 x 18 with 2 px margins.
+    // Identical endpoint insets and radii keep the travel symmetric, and ky is
+    // the track midpoint at every animation frame.
+    const float knobInset = 2.f;
+    const float knobRx = 14.f;
+    const float knobRy = 9.f;
+    const float leftCentre = r.left + knobInset + knobRx;
+    const float rightCentre = r.right - knobInset - knobRx;
+    const float kx = leftCentre + (rightCentre - leftCentre) * progress;
+    const float ky = (r.top + r.bottom) * 0.5f;
+    g_brush->SetColor(Col(1.f, 1.f, 1.f));
+    const D2D1_RECT_F knobRect = D2D1::RectF(kx - knobRx, ky - knobRy, kx + knobRx, ky + knobRy);
+    g_rt->FillRoundedRectangle(D2D1::RoundedRect(knobRect, knobRy, knobRy), g_brush.Get());
+}
+
 static void PaintContent() {
     const float cw = g_layoutW - kSideW - 60.f;
     float cx = kSideW + 30.f;
     const wchar_t* titlesZh[6] = {L"锁屏样式", L"锁屏壁纸", L"", L"字体", L"", L"关于"};
     const wchar_t* titlesEn[6] = {L"Lock Screen Style", L"Lock Screen Wallpaper", L"", L"Fonts", L"", L"About"};
-    Text(g_tTitle.Get(), L(titlesZh[g_page], titlesEn[g_page]), cx, 26, g_layoutW - 30, 72, Col(0.11f, 0.11f, 0.12f));
 
     std::vector<Row> rows = BuildRows(g_page);
     g_langPopupRect = D2D1::RectF(0, 0, 0, 0);
-    float rowH = (g_page == 1) ? 44.f : 50.f;
-    if (g_page == 0 && rows.size() > 11) rowH = 586.f / (float)rows.size();   // keep the card above the bottom bar
-    const float top = 88.f;
+    const bool stylePreviewMode = g_page == 0;
+    float stylePreviewH = 0.f;
+    if (stylePreviewMode) {
+        RECT mon{};
+        float aspect = 1080.f / 1920.f;
+        if (GetPrimaryMonitorRect(&mon) && mon.right > mon.left && mon.bottom > mon.top)
+            aspect = (float)(mon.bottom - mon.top) / (float)(mon.right - mon.left);
+        stylePreviewH = cw * aspect;
+        if (stylePreviewH > 390.f) stylePreviewH = 390.f;
+    }
+    float rowH = (g_page == 1) ? 44.f : 42.f;
+    const float top = kTitleH + 10.f;
+    // Match the floating sidebar's bottom edge when the scrolling content is clipped.
+    const float contentBottom = g_layoutH - kGlassBottomGap;
     const float previewH = 150.f;
-    const float cardTop = (g_page == 3) ? top + previewH + 14.f : top;   // Fonts page: preview box sits above the card
+    const float cardTop = (g_page == 3) ? top + previewH + 14.f : (stylePreviewMode ? top + stylePreviewH + 12.f : top);
     float cardH = rowH * rows.size();
+    if (stylePreviewMode) {
+        const float totalH = stylePreviewH + 12.f + cardH;
+        const float viewH = contentBottom - top;
+        g_styleMaxScroll = std::max(0, (int)ceilf(totalH - viewH));
+        const float maxScroll = (float)g_styleMaxScroll;
+        g_styleScrollTarget = std::max(0.f, std::min(maxScroll, g_styleScrollTarget));
+        g_styleScrollPos = std::max(0.f, std::min(maxScroll, g_styleScrollPos));
+        if (g_styleScrollAnim && fabsf(g_styleScrollTarget - g_styleScrollPos) < 0.05f) {
+            g_styleScrollPos = g_styleScrollTarget;
+            g_styleScrollAnim = false;
+        }
+        g_styleCardRect = D2D1::RectF(cx, top, cx + cw, contentBottom);
+    } else {
+        g_styleScrollPos = 0.f;
+        g_styleScrollTarget = 0.f;
+        g_styleScrollAnim = false;
+        g_styleMaxScroll = 0;
+        g_styleCardRect = D2D1::RectF(0, 0, 0, 0);
+    }
     const float accent[3] = {0.04f, 0.52f, 1.0f};
+    const float styleScrollPx = stylePreviewMode ? g_styleScrollPos : 0.f;
+    const float drawPreviewTop = top - styleScrollPx;
+    const float drawCardTop = cardTop - styleScrollPx;
+    // At rest the page starts below the title bar.  Pull it upward to pass under
+    // the gradient header; the header veil is painted afterward, not a solid block.
+    // Use a rounded viewport clip so both bottom corners of the truncated content
+    // are rounded rather than flat-cut, and align its foot with the sidebar card.
+    ComPtr<ID2D1Layer> contentClipLayer;
+    bool contentClipIsLayer = false;
+    if (stylePreviewMode) {
+        contentClipIsLayer = PushRoundedClip(D2D1::RectF(cx, 0.f, cx + cw, contentBottom), 12.f, contentClipLayer);
+        if (!contentClipIsLayer) g_rt->PushAxisAlignedClip(D2D1::RectF(cx, 0.f, cx + cw, contentBottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
     if (g_page == 3) PaintFontPreview(cx, cw, top, previewH);
+    if (stylePreviewMode) PaintStylePreview(cx, drawPreviewTop, cw, stylePreviewH);
     if (g_page != 1) {
-    FillRect(cx, cardTop, cx + cw, cardTop + cardH, Col(0.957f, 0.957f, 0.965f), 12.f);
+    FillRect(cx, drawCardTop, cx + cw, drawCardTop + cardH, Col(0.957f, 0.957f, 0.965f), 12.f);
+    const size_t styleHitStart = g_hits.size();
 
     for (size_t i = 0; i < rows.size(); ++i) {
         const Row& row = rows[i];
-        float y0 = cardTop + rowH * i, cy = y0 + rowH / 2.f;
+        float y0 = drawCardTop + rowH * i, cy = y0 + rowH / 2.f;
+        if (stylePreviewMode && (y0 + rowH <= (g_styleScrollPos > 0.01f ? 0.f : top) + 0.5f || y0 >= contentBottom - 0.5f)) continue;
         if (g_jumpUid != 0 && g_jumpUid == row.uid && row.type != 7) {
             // Brief macOS-style landing highlight: makes the exact row obvious after a search jump.
             FillMacRounded(cx + 6, y0 + 2, cx + cw - 6, y0 + rowH - 2, 8.f, Col(accent[0], accent[1], accent[2], 0.13f));
         }
         if (i > 0) FillRect(cx + 16, y0, cx + cw - 16, y0 + 1, Col(0.885f, 0.885f, 0.90f));
-        Text(g_tLabel.Get(), row.label, cx + 18, y0, cx + cw - 300, y0 + rowH, Col(0.11f, 0.11f, 0.12f));
+        Text(g_tRowLabel.Get(), row.label, cx + 18, y0, cx + cw - 300, y0 + rowH, Col(0.11f, 0.11f, 0.12f));
 
         if (row.type == 7) { // static info value shown on the right
             Text(g_tValue.Get(), row.hint, cx + cw - 300.f, y0, cx + cw - 18.f, y0 + rowH, Col(0.42f, 0.42f, 0.45f));
@@ -2455,14 +3321,10 @@ static void PaintContent() {
             AddHit(H_DROPDOWN, row.uid, 0, r, row.pi);
             g_langPopupRect = D2D1::RectF(x0, r.bottom + 4.f, x1, r.bottom + 4.f + 8.f + 32.f * LANG_COUNT);
         } else if (row.type == 0) { // toggle
-            float w = 42.f, h = 25.f, x1 = cx + cw - 16.f, x0 = x1 - w;
+            const float w = kToggleWidth, h = kToggleHeight, x1 = cx + cw - 16.f, x0 = x1 - w;
             D2D1_RECT_F r = D2D1::RectF(x0, cy - h / 2, x1, cy + h / 2);
             bool on = row.pb && *row.pb;
-            g_brush->SetColor(on ? Col(accent[0], accent[1], accent[2]) : Col(0.81f, 0.81f, 0.84f));
-            g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, h / 2, h / 2), g_brush.Get());
-            float kx = on ? x1 - h / 2.f : x0 + h / 2.f;
-            g_brush->SetColor(Col(1, 1, 1));
-            g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), h / 2.f - 2.2f, h / 2.f - 2.2f), g_brush.Get());
+            DrawSettingsToggle(r, row.uid, on);
             AddHit(H_TOGGLE, row.uid, 0, r, row.pb);
         } else if (row.type == 1) { // segmented choice
             int n = (int)row.opts.size();
@@ -2531,6 +3393,18 @@ static void PaintContent() {
         }
     }
 
+    if (stylePreviewMode) {
+        if (contentClipIsLayer) g_rt->PopLayer();
+        else g_rt->PopAxisAlignedClip();
+        for (size_t k = styleHitStart; k < g_hits.size();) {
+            D2D1_RECT_F& hr = g_hits[k].r;
+            hr.top = std::max(hr.top, top);
+            hr.bottom = std::min(hr.bottom, contentBottom);
+            if (hr.bottom - hr.top < 6.f) g_hits.erase(g_hits.begin() + (ptrdiff_t)k);
+            else ++k;
+        }
+    }
+
     if (g_page == 5 && g_langOpen && g_langPopupRect.right > g_langPopupRect.left) {
         const D2D1_RECT_F pr = g_langPopupRect;
         const float popR = 22.f;
@@ -2588,15 +3462,21 @@ static void PaintContent() {
         g_fontViewCount = (int)view.size();
         g_fontVisibleRows = visible;
         int maxScroll = g_fontViewCount > visible ? g_fontViewCount - visible : 0;
-        if (g_fontScroll > maxScroll) g_fontScroll = maxScroll;
-        if (g_fontScroll < 0) g_fontScroll = 0;
+        ClampSmoothScroll(g_fontSmooth, (float)maxScroll * itemH);
+        const float fontPos = g_fontSmooth.pos;
+        const int firstFontRow = (std::min)((int)view.size(), (int)floorf(fontPos / itemH));
+        const float fontFrac = fontPos - (float)firstFontRow * itemH;
+        g_fontScroll = firstFontRow;
+        g_fontTrackTop = g_fontTrackBottom = 0;
         const std::wstring& curFam = g_fontSlot == 0 ? g_cfg.clock_font : g_cfg.text_font;
         if (view.empty()) {
             Text(g_tLabel.Get(), L(L"没有匹配的字体", L"No matching fonts"), g_fontListRect.left + 10, g_fontListRect.top, g_fontListRect.right, g_fontListRect.top + itemH, Col(0.55f, 0.55f, 0.58f));
         }
-        for (int i = 0; i < visible && g_fontScroll + i < (int)view.size(); ++i) {
-            int fi = view[g_fontScroll + i];
-            float ry = g_fontListRect.top + itemH * i;
+        g_rt->PushAxisAlignedClip(g_fontListRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        for (int i = 0; i < visible + 1 && firstFontRow + i < (int)view.size(); ++i) {
+            int fi = view[firstFontRow + i];
+            float ry = g_fontListRect.top + itemH * (float)i - fontFrac;
+            if (ry >= g_fontListRect.bottom) break;
             D2D1_RECT_F r = D2D1::RectF(g_fontListRect.left, ry, g_fontListRect.right - 8, ry + itemH);
             bool sel = !curFam.empty() && _wcsicmp(curFam.c_str(), g_fonts[fi].c_str()) == 0;
             if (sel) {
@@ -2613,23 +3493,10 @@ static void PaintContent() {
                 StrokeRect(r.left, r.top, r.left + sw, r.bottom, Col(accent[0], accent[1], accent[2]), 10.f, 2.f);
             }
             Text(g_tLabel.Get(), g_fonts[fi], r.left + 12, r.top, r.right - 6, r.bottom, sel ? Col(accent[0], accent[1], accent[2]) : Col(0.13f, 0.13f, 0.15f));
-            AddHit(H_FONTITEM, 700, fi, r);
+            const float hitT = std::max(ry, g_fontListRect.top), hitB = std::min(ry + itemH, g_fontListRect.bottom);
+            if (hitB > hitT) AddHit(H_FONTITEM, 700, fi, D2D1::RectF(r.left, hitT, r.right, hitB));
         }
-        // scrollbar (draggable-free: click on the track jumps to that position; mouse wheel also works)
-        if (g_fontViewCount > visible) {
-            float trackX = px1 - 18;
-            float trackH = listH - itemH;
-            g_fontTrackTop = g_fontListRect.top;
-            g_fontTrackBottom = g_fontListRect.top + trackH;
-            FillRect(trackX, g_fontTrackTop, trackX + 4, g_fontTrackBottom, Col(0, 0, 0, 0.07f), 2.f);
-            float thumbH = trackH * (float)visible / (float)g_fontViewCount;
-            if (thumbH < 16) thumbH = 16;
-            float ty = g_fontTrackTop + (trackH - thumbH) * (float)g_fontScroll / (float)(g_fontViewCount - visible ? g_fontViewCount - visible : 1);
-            FillRect(trackX, ty, trackX + 4, ty + thumbH, Col(0.55f, 0.55f, 0.6f, 0.9f), 2.f);
-            AddHit(H_FONTSCROLL, 701, 0, D2D1::RectF(trackX - 5, g_fontTrackTop, trackX + 9, g_fontTrackBottom));
-        } else {
-            g_fontTrackTop = g_fontTrackBottom = 0;
-        }
+        g_rt->PopAxisAlignedClip();
     }
 
     if (g_page == 1) PaintWallpaperPage(cx, cw);
@@ -2651,9 +3518,11 @@ static void CreateFormats() {
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         return f;
     };
-    g_tTitle = make(18.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    g_tTitle = make(15.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     g_tLabel = make(13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
     g_tPopup = make(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+    // Setting rows use the Medium face: a touch heavier than body copy without becoming bold.
+    g_tRowLabel = make(13.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING);
     g_tValue = make(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
     g_tSmall = make(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
     g_tSide = make(13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -2749,33 +3618,112 @@ static void FillCallerRoundedRect(float l, float t, float r, float b, float radi
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(l, t, r, b), radius, radius), g_brush.Get());
 }
 
+// Settings-only persistent CPU collaborators for the software glass renderer.
+#include "glass_scheduler.inc"
+
 static void BoxBlurH(const float* src, float* dst, int w, int h, int r) {
     const float inv = 1.0f / (float)(2 * r + 1);
-    for (int y = 0; y < h; ++y) {
-        const float* row = src + (size_t)y * w;
-        float* out = dst + (size_t)y * w;
-        float sum = 0.0f;
-        for (int k = -r; k <= r; ++k) sum += row[k < 0 ? 0 : (k >= w ? w - 1 : k)];
-        for (int x = 0; x < w; ++x) {
-            out[x] = sum * inv;
-            int add = x + r + 1; if (add >= w) add = w - 1;
-            int sub = x - r;     if (sub < 0) sub = 0;
-            sum += row[add] - row[sub];
+    auto rows = [&](int yb, int ye) {
+        for (int y = yb; y < ye; ++y) {
+            const float* row = src + (size_t)y * w;
+            float* out = dst + (size_t)y * w;
+            float sum = 0.0f;
+            for (int k = -r; k <= r; ++k) sum += row[k < 0 ? 0 : (k >= w ? w - 1 : k)];
+            for (int x = 0; x < w; ++x) {
+                out[x] = sum * inv;
+                int add = x + r + 1; if (add >= w) add = w - 1;
+                int sub = x - r;     if (sub < 0) sub = 0;
+                sum += row[add] - row[sub];
+            }
         }
-    }
+    };
+    if ((size_t)w * (size_t)h < 12288u || h < 8) rows(0, h);
+    else GlassParallelItems(h, 8, rows);
 }
 
 static void BoxBlurV(const float* src, float* dst, int w, int h, int r) {
     const float inv = 1.0f / (float)(2 * r + 1);
-    for (int x = 0; x < w; ++x) {
-        float sum = 0.0f;
-        for (int k = -r; k <= r; ++k) sum += src[(size_t)(k < 0 ? 0 : (k >= h ? h - 1 : k)) * w + x];
-        for (int y = 0; y < h; ++y) {
-            dst[(size_t)y * w + x] = sum * inv;
-            int add = y + r + 1; if (add >= h) add = h - 1;
-            int sub = y - r;     if (sub < 0) sub = 0;
-            sum += src[(size_t)add * w + x] - src[(size_t)sub * w + x];
+    auto columns = [&](int xb, int xe) {
+        for (int x = xb; x < xe; ++x) {
+            float sum = 0.0f;
+            for (int k = -r; k <= r; ++k) sum += src[(size_t)(k < 0 ? 0 : (k >= h ? h - 1 : k)) * w + x];
+            for (int y = 0; y < h; ++y) {
+                dst[(size_t)y * w + x] = sum * inv;
+                int add = y + r + 1; if (add >= h) add = h - 1;
+                int sub = y - r;     if (sub < 0) sub = 0;
+                sum += src[(size_t)add * w + x] - src[(size_t)sub * w + x];
+            }
         }
+    };
+    if ((size_t)w * (size_t)h < 12288u || w < 8) columns(0, w);
+    else {
+        // A vertical pass touches one float per row.  Dispatching single columns
+        // made neighbouring workers write the same cache lines.  Keep each job
+        // on a 16-column (one 64-byte line) band; the arithmetic in columns()
+        // is untouched, including its original summation order.
+        const int bandCols = 16;
+        const int bands = (w + bandCols - 1) / bandCols;
+        GlassParallelItems(bands, 8, [&](int bb, int be) {
+            columns(bb * bandCols, (std::min)(w, be * bandCols));
+        });
+    }
+}
+
+static inline float GlassSrgbToLinear(float v);
+static inline float GlassLinearToSrgb(float v);
+static ComPtr<IWICBitmap> g_topGlassWic;
+static ComPtr<ID2D1Bitmap> g_topGlassBmp;
+static bool g_topGlassDirty = true;
+static int g_topGlassW = 0, g_topGlassOutH = 0;
+static bool g_topBlurSkipRebuild = false;
+static unsigned long long g_topGlassHash = 0;
+static int g_topGlassBlurK = -1, g_topGlassMaskK = -1, g_topGlassRadiusK = -1, g_topGlassHeightK = -1;
+static int g_topGlassFW = 0, g_topGlassFH = 0, g_topGlassTopPx = 0;
+static float g_topGlassScaleK = 0.f;
+
+// The title row itself is reserved by layout.  For its background, repeat the first row
+// of real page content upward, blur it in linear light, then fade that blurred veil back
+// into the sharp content.  Thus the header is a soft colour gradient derived from the
+// page, not a solid white strip or a white rectangle painted over the avoidance area.
+static void DrawTopGradientBlur() {
+    // Pure white gradient veil over this window's own content.  It samples nothing from
+    // the desktop and applies no blur; underlying page pixels show through as alpha falls
+    // smoothly to zero at the gradient radius.
+    if (g_bgOnly || !g_rt || g_layoutW <= 0) return;
+    const float mask = (float)(std::max)(0, (std::min)(g_pg.topWhiteMask, 100)) / 100.0f;
+    const float height = (float)(std::max)(0, (std::min)(g_pg.topHeight, 400));
+    const float radius = (float)(std::max)(0, (std::min)(g_pg.topRadius, 400));
+    if (mask <= 0.f || radius <= 0.f) return;
+    // Height is the strong upper band; radius is the soft tail below it.  Both the
+    // band and tail are gradients, so there is never a flat white rectangle or hard cut.
+    const float total = height + radius;
+    if (total <= 0.f) return;
+    const int N = 24;
+    std::vector<D2D1_GRADIENT_STOP> gs((size_t)N + 1);
+    for (int i = 0; i <= N; ++i) {
+        const float y = total * (float)i / (float)N;
+        float fade;
+        if (height > 0.f && y <= height) {
+            float u = y / height; u = u * u * (3.0f - 2.0f * u);
+            fade = 1.0f - 0.16f * u;
+        } else {
+            float u = (y - height) / radius; u = u * u * (3.0f - 2.0f * u);
+            const float tailTop = height > 0.f ? 0.84f : 1.0f;
+            fade = tailTop * (1.0f - u);
+        }
+        gs[(size_t)i].position = y / total;
+        gs[(size_t)i].color = Col(1.0f, 1.0f, 1.0f, mask * fade);
+    }
+    ComPtr<ID2D1GradientStopCollection> stops;
+    if (FAILED(g_rt->CreateGradientStopCollection(gs.data(), N + 1, D2D1_GAMMA_1_0, D2D1_EXTEND_MODE_CLAMP, &stops))) return;
+    ComPtr<ID2D1LinearGradientBrush> veil;
+    const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, total));
+    if (FAILED(g_rt->CreateLinearGradientBrush(props, stops.Get(), &veil))) return;
+    ComPtr<ID2D1Layer> clip;
+    if (PushRoundedClip(D2D1::RectF(0.f, 0.f, g_layoutW, g_layoutH), kWinRadius, clip)) {
+        g_rt->FillRectangle(D2D1::RectF(0.f, 0.f, g_layoutW, total), veil.Get());
+        g_rt->PopLayer();
     }
 }
 
@@ -2827,6 +3775,103 @@ static void DebugGeoPixel(int px, int py, float& r, float& g, float& b) {
 }
 
 static std::vector<BYTE> g_bgPixels;
+
+// Sampling radius actually reachable by the search lens for the current material.
+// The old estimate reserved the maximum bend limit, although the optical profile only
+// reaches a much smaller deflection; the unused pixels never influenced the output.
+static int SearchGlassMarginPx(int pw, int ph, float S) {
+    const float sigma = (std::max)(0.0f, (float)g_cfg.sg_blur * S);
+    int rr[3] = {0, 0, 0};
+    if (sigma > 0.2f) {
+        const int base = (std::max)(0, (int)floorf(sqrtf(sigma * sigma + 0.25f) - 0.5f));
+        double bestErr = 1e30;
+        for (int mask = 0; mask < 8; ++mask) {
+            int cand[3]; double variance = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                cand[k] = base + ((mask >> k) & 1);
+                variance += (double)cand[k] * (double)(cand[k] + 1) / 3.0;
+            }
+            const double err = fabs(variance - (double)sigma * (double)sigma);
+            if (err < bestErr) {
+                bestErr = err;
+                for (int k = 0; k < 3; ++k) rr[k] = cand[k];
+            }
+        }
+    }
+    const int blurSupport = rr[0] + rr[1] + rr[2];
+    const float minDim = (std::min)((float)pw, (float)ph);
+    const float bevel = g_cfg.sg_edge > 0 ? (float)g_cfg.sg_edge * S : (float)g_cfg.sg_height * S * 2.5f;
+    const float bevelField = (std::max)(2.0f, (std::min)(bevel, minDim * 0.45f));
+    const float ringField = (std::max)(2.0f, (std::min)(bevelField * 0.6f, minDim * 0.24f));
+    const float refractK = (std::max)(0.1f, (std::min)((float)g_cfg.sg_refract / 32.0f, 3.5f));
+    float amp = ringField * 0.45f * refractK;
+    const float maxOff = (float)g_cfg.sg_bend * 3.0f * S;
+    if (amp > maxOff) amp = maxOff;
+    const float disp = (float)g_cfg.sg_dispersion / 100.0f;
+    return (int)ceilf(amp * (1.0f + disp)) + blurSupport + 4;
+}
+
+// Pixels for the search capsule are captured AFTER the moving navigation rows have been
+// painted and BEFORE the capsule itself. The capsule is therefore a true front layer over
+// the rows rather than a fixed white panel masking them at the top of the list.
+static std::vector<BYTE> g_searchBgPixels;
+static UINT g_searchBgStride = 0;
+static int g_searchBgW = 0, g_searchBgH = 0;
+static bool g_searchBgValid = false;
+
+static bool CaptureSearchBackdrop(const D2D1_RECT_F& sr) {
+    g_searchBgValid = false;
+    if (!g_frameBmp || !g_rt || g_frameW <= 0 || g_frameH <= 0) return false;
+    const float sc = g_scale;
+    const int pw = (std::max)(8, (int)lroundf((sr.right - sr.left) * sc));
+    const int ph = (std::max)(8, (int)lroundf((sr.bottom - sr.top) * sc));
+    if (pw > 1600 || ph > 256) return false;
+    const int margin = SearchGlassMarginPx(pw, ph, sc);
+    const int x0 = (int)floorf(sr.left * sc) - margin;
+    const int y0 = (int)floorf(sr.top * sc) - margin;
+    const int rw = pw + margin * 2, rh = ph + margin * 2;
+    // Commit the rows already drawn into this frame's WIC surface, read the real colours,
+    // then reopen the same target for the search glass and the popup above it.
+    HRESULT hf = g_rt->EndDraw();
+    if (FAILED(hf)) {
+        g_rt->BeginDraw();
+        g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
+        return false;
+    }
+    bool ok = false;
+    WICRect full = {0, 0, (INT)g_frameW, (INT)g_frameH};
+    ComPtr<IWICBitmapLock> lock;
+    if (SUCCEEDED(g_frameBmp->Lock(&full, WICBitmapLockRead, &lock))) {
+        UINT stride = 0, size = 0; BYTE* src = nullptr;
+        if (SUCCEEDED(lock->GetStride(&stride)) && SUCCEEDED(lock->GetDataPointer(&size, &src)) && src && size >= (size_t)stride * (size_t)g_frameH) {
+            g_searchBgPixels.resize((size_t)rw * (size_t)rh * 4);
+            for (int y = 0; y < rh; ++y) {
+                const int gy = std::max(0, std::min((int)g_frameH - 1, y0 + y));
+                const BYTE* srrow = src + (size_t)gy * stride;
+                BYTE* drrow = &g_searchBgPixels[(size_t)y * (size_t)rw * 4];
+                for (int x = 0; x < rw; ++x) {
+                    const int gx = std::max(0, std::min((int)g_frameW - 1, x0 + x));
+                    memcpy(drrow + (size_t)x * 4, srrow + (size_t)gx * 4, 4);
+                }
+            }
+            g_searchBgStride = (UINT)((size_t)rw * 4);
+            g_searchBgW = rw; g_searchBgH = rh;
+            ok = true;
+        }
+    }
+    // WIC forbids D2D from committing while our read lock is alive.
+    lock.Reset();
+    // WIC forbids D2D from committing while our read lock is alive.
+    lock.Reset();
+    g_rt->BeginDraw();
+    g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
+    g_searchBgValid = ok;
+    return ok;
+}
+
+static std::vector<BYTE> g_sidebarBgPixels;
+static UINT g_sidebarBgStride = 0;
+static int g_sidebarBgW = 0, g_sidebarBgH = 0;
 static UINT g_bgStride = 0;
 static int g_bgW = 0, g_bgH = 0;
 
@@ -2857,9 +3902,23 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg) {
     keyPart(fRimLight); keyPart(g_searchWhiteMask); keyPart((int)geoBackdrop); keyPart(previewBg);
     keyPart(srPx0); keyPart(srPy0);
     const bool realBackdrop = previewBg == -1 && !geoBackdrop;
+    const bool liveBackdrop = realBackdrop && g_searchBgValid && !g_searchBgPixels.empty() && g_searchBgW > 0 && g_searchBgH > 0;
     keyPart(realBackdrop ? 1 : 0);
+    keyPart(liveBackdrop ? 3 : 0);
     unsigned int backdropHash = 2166136261u;
-    if (realBackdrop && !g_bgPixels.empty() && g_bgW > 0 && g_bgH > 0) {
+    if (liveBackdrop) {
+        // Fingerprint every pixel of the small live ROI. Any movement of a row, icon,
+        // selection colour or the glass behind the capsule invalidates the lens at once.
+        for (int by = 0; by < g_searchBgH; ++by) {
+            const BYTE* row = &g_searchBgPixels[(size_t)by * g_searchBgStride];
+            for (int bx = 0; bx < g_searchBgW; ++bx) {
+                const BYTE* q = row + (size_t)bx * 4;
+                backdropHash = (backdropHash ^ q[0]) * 16777619u;
+                backdropHash = (backdropHash ^ q[1]) * 16777619u;
+                backdropHash = (backdropHash ^ q[2]) * 16777619u;
+            }
+        }
+    } else if (realBackdrop && !g_bgPixels.empty() && g_bgW > 0 && g_bgH > 0) {
         for (int by = 0; by < g_bgH; by += 3) {
             const BYTE* row = &g_bgPixels[(size_t)by * g_bgStride];
             for (int bx = 0; bx < g_bgW; bx += 4) {
@@ -2897,12 +3956,13 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg) {
         const int blurSupport = blurR[0] + blurR[1] + blurR[2];
         const float dropBendK = 3.0f;
         const int maxBendPx = (int)ceilf((float)fBend * dropBendK * S);
-        const int margin = maxBendPx + blurSupport + 4;
+        const int margin = SearchGlassMarginPx(pw, ph, S);
         const int rw = pw + margin * 2, rh = ph + margin * 2;
         const int ax0 = srPx0 - margin, ay0 = srPy0 - margin;
         const size_t rn = (size_t)rw * (size_t)rh;
         std::vector<float> er(rn), eg(rn), eb(rn), tmp(rn);
-        for (int y = 0; y < rh; ++y) {
+        auto loadAndDecode = [&](int yb, int ye) {
+        for (int y = yb; y < ye; ++y) {
             const int sy = ay0 + y;
             for (int x = 0; x < rw; ++x) {
                 const int sx = ax0 + x;
@@ -2911,10 +3971,17 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg) {
                     er[k] = 1.0f; eg[k] = 1.0f; eb[k] = 1.0f;
                 } else if (geoBackdrop) {
                     DebugGeoPixel(sx, sy, er[k], eg[k], eb[k]);
+                } else if (liveBackdrop) {
+                    // This frame's real pixels: liquid-glass sidebar + moving icons/labels.
+                    // x,y are local ROI coordinates; sx,sy are full-window coordinates.
+                    const int bx = x < 0 ? 0 : (x >= g_searchBgW ? g_searchBgW - 1 : x);
+                    const int by = y < 0 ? 0 : (y >= g_searchBgH ? g_searchBgH - 1 : y);
+                    const BYTE* q = &g_searchBgPixels[(size_t)by * g_searchBgStride + (size_t)bx * 4];
+                    const float a = (float)q[3] * (1.0f / 255.0f);
+                    const float inv = a > 0.001f ? 1.0f / (a * 255.0f) : 0.0f;
+                    er[k] = (float)q[2] * inv; eg[k] = (float)q[1] * inv; eb[k] = (float)q[0] * inv;
                 } else if (!g_bgPixels.empty() && g_bgW > 0 && g_bgH > 0) {
-                    // Sample the real, clean application pixels behind the sidebar capsule.
-                    // The old synthetic studio gradient painted a grey bottom that existed
-                    // nowhere in the UI, so even a white veil could only turn it grey.
+                    // Offscreen previews / first frames before the live ROI is available.
                     const int bx = sx < 0 ? 0 : (sx >= g_bgW ? g_bgW - 1 : sx);
                     const int by = sy < 0 ? 0 : (sy >= g_bgH ? g_bgH - 1 : sy);
                     const BYTE* q = &g_bgPixels[(size_t)by * g_bgStride + (size_t)bx * 4];
@@ -2924,16 +3991,19 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg) {
                 } else {
                     // No snapshot yet (first paint): the sidebar base is white, not grey.
                     er[k] = 1.0f; eg[k] = 1.0f; eb[k] = 1.0f;
-                }            }
-        }
+                }
+            }
         // A Gaussian is a mix of light, not a mix of gamma-encoded numbers.  Decode before
         // blurring so a large sigma keeps the brightness of the backdrop instead of sinking
         // toward a dark grey; encode each sampled channel again before applying the white veil.
-        for (size_t i = 0; i < rn; ++i) {
-            er[i] = GlassSrgbToLinear(er[i]);
-            eg[i] = GlassSrgbToLinear(eg[i]);
-            eb[i] = GlassSrgbToLinear(eb[i]);
+            for (size_t i = (size_t)y * rw; i < (size_t)(y + 1) * rw; ++i) {
+                er[i] = GlassSrgbToLinear(er[i]);
+                eg[i] = GlassSrgbToLinear(eg[i]);
+                eb[i] = GlassSrgbToLinear(eb[i]);
+            }
         }
+        };
+        GlassParallelItems(rh, 8, loadAndDecode);
         if (blurSupport > 0) {
             std::vector<float>* chans[3] = { &er, &eg, &eb };
             for (auto* ch : chans) {
@@ -2988,7 +4058,8 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg) {
 
         const size_t n = (size_t)pw * (size_t)ph;
         std::vector<BYTE> out(n * 4, 0);
-        for (int y = 0; y < ph; ++y) {
+        auto shadeRows = [&](int yb, int ye) {
+        for (int y = yb; y < ye; ++y) {
             const float fy = y + 0.5f;
             for (int x = 0; x < pw; ++x) {
                 const size_t i = (size_t)y * pw + x;
@@ -3048,6 +4119,8 @@ static bool DrawSearchLiquidGlass(const D2D1_RECT_F& sr, int previewBg) {
                 q[3] = (BYTE)(std::max)(0.0f, (std::min)(m * 255.0f + 0.5f, 255.0f));
             }
         }
+        };
+        GlassParallelItems(ph, 8, shadeRows);
         ComPtr<IWICBitmap> bmp;
         HRESULT hsm = g_wic->CreateBitmapFromMemory(pw, ph, GUID_WICPixelFormat32bppPBGRA, (UINT)(pw * 4), (UINT)out.size(), out.data(), &bmp);
         if (FAILED(hsm)) return false;
@@ -3087,12 +4160,34 @@ static void BuildControlBackdrop() {
     else g_rt->Clear(Col(0, 0, 0, 0));
     FillCallerRoundedRect(0, 0, g_layoutW, g_layoutH, kWinRadius, Col(1.f, 1.f, 1.f, 1.f));
     PaintContent();
-    // Include the sidebar's real rendered base (tint, traffic lights, capsule, navigation)
-    // in the clean snapshot.  The floating search menu lives over the sidebar and must
-    // refract what is actually beneath it, not just the white page.  g_bgOnly keeps the
-    // search menu itself out of this pass so the lens never samples its own pixels.
-    if (g_bgOnly) PaintTrafficAndSidebar();
     HRESULT hr = g_rt->EndDraw();
+    // A page-only snapshot is the sidebar lens' backdrop.  Keep the older snapshot with
+    // the sidebar foreground for menus floating over it.
+    if (SUCCEEDED(hr)) {
+        bool captured = false;
+        {
+            WICRect lr = {0, 0, (INT)g_frameW, (INT)g_frameH};
+            ComPtr<IWICBitmapLock> lock;
+            if (SUCCEEDED(bmp->Lock(&lr, WICBitmapLockRead, &lock))) {
+                UINT stride = 0, cb = 0, cw = 0, ch = 0; BYTE* px = nullptr;
+                if (SUCCEEDED(lock->GetStride(&stride)) && SUCCEEDED(lock->GetSize(&cw, &ch)) && SUCCEEDED(lock->GetDataPointer(&cb, &px))) {
+                    g_sidebarBgStride = stride;
+                    g_sidebarBgW = g_frameW; g_sidebarBgH = g_frameH;
+                    g_sidebarBgPixels.assign(px, px + (size_t)stride * (size_t)g_frameH);
+                    captured = true;
+                }
+            }
+        }
+        if (!captured) hr = E_FAIL;
+    }
+    if (SUCCEEDED(hr)) {
+        g_rt->BeginDraw();
+        {
+            g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
+            if (g_bgOnly) PaintTrafficAndSidebar();
+            hr = g_rt->EndDraw();
+        }
+    }
     g_bgOnly = false;
     g_rt = mainRt;
     g_brush = mainBrush;
@@ -3315,7 +4410,8 @@ static GlassBackdrop BuildGlassBackdrop() {
     const size_t n = (size_t)rw * rh;
     std::vector<float> ch[3], tmp(n);
     for (int c = 0; c < 3; ++c) ch[c].resize(n);
-    for (int y = 0; y < rh; ++y) {
+    auto snapshotRows = [&](int yb, int ye) {
+    for (int y = yb; y < ye; ++y) {
         const BYTE* p = frame + (size_t)(roiT + y) * stride + (size_t)roiL * 4;
         const size_t row = (size_t)y * rw;
         for (int x = 0; x < rw; ++x, p += 4) {
@@ -3330,6 +4426,8 @@ static GlassBackdrop BuildGlassBackdrop() {
             ch[2][row + x] = (float)p[2] + invA;   // R over white
         }
     }
+    };
+    GlassParallelItems(rh, 8, snapshotRows);
     frame = nullptr;
     lock.Reset();
 
@@ -3351,7 +4449,8 @@ static GlassBackdrop BuildGlassBackdrop() {
     wl->GetDataPointer(&dstSize, &dst);
     if (!dst) return out;
     auto toByte = [](float v) -> BYTE { return (BYTE)std::min(255.0f, std::max(0.0f, v + 0.5f)); };
-    for (int y = 0; y < rh; ++y) {
+    auto packRows = [&](int yb, int ye) {
+    for (int y = yb; y < ye; ++y) {
         BYTE* q = dst + (size_t)y * dstStride;
         const size_t row = (size_t)y * rw;
         for (int x = 0; x < rw; ++x, q += 4) {
@@ -3361,6 +4460,8 @@ static GlassBackdrop BuildGlassBackdrop() {
             q[3] = 255;
         }
     }
+    };
+    GlassParallelItems(rh, 8, packRows);
     wl.Reset();
     g_glassBmp = blur;
     out.x = roiL; out.y = roiT; out.w = rw; out.h = rh;
@@ -3380,31 +4481,86 @@ static void PresentLayered() {
     lock->GetDataPointer(&cbSize, &pixels);
     if (!pixels) return;
 
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = (LONG)g_frameW;
-    bmi.bmiHeader.biHeight = -(LONG)g_frameH;   // top-down
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
     HDC screen = GetDC(nullptr);
-    HDC mem = CreateCompatibleDC(screen);
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (dib && bits) {
-        HGDIOBJ old = SelectObject(mem, dib);
+    if (g_presentDib && (g_presentW != (int)g_frameW || g_presentH != (int)g_frameH)) {
+        DeleteObject(g_presentDib);
+        g_presentDib = nullptr;
+        DeleteDC(g_presentDc);
+        g_presentDc = nullptr;
+        g_presentBits = nullptr;
+        g_presentW = g_presentH = 0;
+    }
+    if (!g_presentDib) {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = (LONG)g_frameW;
+        bmi.bmiHeader.biHeight = -(LONG)g_frameH;   // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        g_presentDc = CreateCompatibleDC(screen);
+        g_presentDib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &g_presentBits, nullptr, 0);
+        if (g_presentDib && g_presentBits && g_presentDc) {
+            g_presentW = (int)g_frameW;
+            g_presentH = (int)g_frameH;
+        } else {
+            if (g_presentDib) DeleteObject(g_presentDib);
+            if (g_presentDc) DeleteDC(g_presentDc);
+            g_presentDib = nullptr; g_presentDc = nullptr; g_presentBits = nullptr;
+        }
+    }
+    if (g_presentDib && g_presentBits && g_presentDc) {
         const size_t rowBytes = (size_t)g_frameW * 4;
-        BYTE* q = (BYTE*)bits;
-        for (UINT y = 0; y < g_frameH; ++y) memcpy(q + (size_t)y * rowBytes, pixels + (size_t)y * stride, rowBytes);
+        BYTE* q = (BYTE*)g_presentBits;
+        if (stride == rowBytes) memcpy(q, pixels, rowBytes * g_frameH);
+        else for (UINT y = 0; y < g_frameH; ++y) memcpy(q + (size_t)y * rowBytes, pixels + (size_t)y * stride, rowBytes);
+        HGDIOBJ old = SelectObject(g_presentDc, g_presentDib);
         SIZE sz = {(LONG)g_frameW, (LONG)g_frameH};
         POINT src = {0, 0};
         BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(g_hwnd, screen, nullptr, &sz, mem, &src, 0, &blend, ULW_ALPHA);
-        SelectObject(mem, old);
+        UpdateLayeredWindow(g_hwnd, screen, nullptr, &sz, g_presentDc, &src, 0, &blend, ULW_ALPHA);
+        SelectObject(g_presentDc, old);
     }
-    if (dib) DeleteObject(dib);
-    DeleteDC(mem);
     ReleaseDC(nullptr, screen);
+}
+
+// Double-click the style preview to show the same read-only frame full screen on the
+// primary monitor. Esc restores the settings window exactly where it was.
+static void EnterLockPreviewFullscreen() {
+    if (!g_hwnd || g_lockPreviewFull || g_page != 0) return;
+    g_lockFullSavedPlacement.length = sizeof(g_lockFullSavedPlacement);
+    GetWindowPlacement(g_hwnd, &g_lockFullSavedPlacement);
+    g_lockFullSavedStyle = GetWindowLongPtrW(g_hwnd, GWL_STYLE);
+    g_lockFullSavedExStyle = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+    RECT mon{};
+    if (!GetPrimaryMonitorRect(&mon)) return;
+    g_lockPreviewFull = true;
+    g_hover = -1;
+    g_dragUid = -1;
+    g_popupUid = 0;
+    g_langOpen = false;
+    g_lockPreviewBmp.Reset();
+    g_lockPreviewWic.Reset();
+    g_lockPreviewDirty = true;
+    SetWindowLongPtrW(g_hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    SetWindowPos(g_hwnd, HWND_TOPMOST, mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void ExitLockPreviewFullscreen() {
+    if (!g_hwnd || !g_lockPreviewFull) return;
+    g_lockPreviewFull = false;
+    SetWindowLongPtrW(g_hwnd, GWL_STYLE, g_lockFullSavedStyle);
+    SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, g_lockFullSavedExStyle);
+    SetWindowPlacement(g_hwnd, &g_lockFullSavedPlacement);
+    SetWindowPos(g_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    g_lockPreviewBmp.Reset();
+    g_lockPreviewWic.Reset();
+    g_lockPreviewDirty = true;
+    SetFocus(g_hwnd);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static void Paint() {
@@ -3412,31 +4568,108 @@ static void Paint() {
     const D2D1_RECT_F gp = SidebarGlassRect();
     g_hitsPrev.swap(g_hits);
     g_hits.clear();
-    // Capture the real app background WITHOUT controls; lenses read these pixels.
-    BuildControlBackdrop();
+    if (g_lockPreviewFull) {
+        g_rt->BeginDraw();
+        g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
+        g_rt->Clear(Col(0, 0, 0, 0));
+        PaintStylePreview(0.f, 0.f, g_layoutW, g_layoutH);
+        HRESULT hrf = g_rt->EndDraw();
+        if (hrf == D2DERR_RECREATE_TARGET) {
+            g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_topGlassBmp.Reset(); g_topGlassDirty = true; g_frameW = 0; g_frameH = 0;
+            g_lockPreviewBmp.Reset(); g_lockPreviewWic.Reset(); g_lockPreviewDirty = true;
+            return;
+        }
+        PresentLayered();
+        return;
+    }
+    // During wheel scrolling only the right-hand content moves.  The sidebar's glass
+    // background and the clean control backdrop are unchanged, so reuse both and run
+    // only the main pass plus presentation.  A full paint refreshes them on any other event.
+    const bool fastScrollFrame = g_scrollFastPaint && g_glassBmp && g_gbW > 0 && g_gbH > 0;
+    // Wallpaper lanes now travel underneath the floating sidebar.  Re-snapshot and
+    // blur only the glass ROI on those animation frames; the control backdrop is still
+    // reused, so the moving cards are refracted instead of sliding behind a frozen tile.
+    const bool liveWallpaperSidebar = fastScrollFrame && g_page == 1 && g_cfg.bg_mode == L"we" &&
+                                      WeLanesTravelling();
+    g_scrollFastPaint = false;
+    g_topBlurSkipRebuild = fastScrollFrame;
+    if (!fastScrollFrame) BuildControlBackdrop();
     g_hits.clear();
 
-    // ---- pass 1: opaque white window with large AA rounded corners + opaque page content.
-    g_rt->BeginDraw();
-    g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
-    if (g_offscreenShot) {
-        g_rt->Clear(Col(0.80f, 0.85f, 0.91f, 1.0f));   // simulated desktop outside the window corners for --shot only
-    } else {
-        g_rt->Clear(Col(0.0f, 0.0f, 0.0f, 0.0f));
+    // ---- pass 1: opaque white page.  During horizontal shelf motion keep the static
+    // page pixels instead of drawing the controls, preview, header and text every tick.
+    if (!liveWallpaperSidebar) InvalidateWePaintCache();
+    const bool reuseWallpaperBase = liveWallpaperSidebar && g_weBaseValid &&
+                                    g_weBaseW == (int)g_frameW && g_weBaseH == (int)g_frameH;
+    HRESULT hr = S_OK;
+    if (!reuseWallpaperBase) {
+        g_hits.clear();
+        g_weSuppressGridPaint = liveWallpaperSidebar;
+        g_rt->BeginDraw();
+        g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
+        if (g_offscreenShot) g_rt->Clear(Col(0.80f, 0.85f, 0.91f, 1.0f));
+        else g_rt->Clear(Col(0.0f, 0.0f, 0.0f, 0.0f));
+        FillCallerRoundedRect(0, 0, g_layoutW, g_layoutH, kWinRadius, Col(1.0f, 1.0f, 1.0f, 1.0f));
+        PaintContent();
+        g_weSuppressGridPaint = false;
+        hr = g_rt->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) {
+            g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_topGlassBmp.Reset(); g_topGlassDirty = true; g_frameW = 0; g_frameH = 0;
+            return;
+        }
+        if (liveWallpaperSidebar) {
+            g_weBaseValid = SnapshotWePaintBase();
+            if (g_weBaseValid) g_weBaseHits = g_hits;
+        }
     }
-    FillCallerRoundedRect(0, 0, g_layoutW, g_layoutH, kWinRadius, Col(1.0f, 1.0f, 1.0f, 1.0f));
-    PaintContent();
-    HRESULT hr = g_rt->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
-        g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_frameW = 0; g_frameH = 0;
-        return;
+    if (liveWallpaperSidebar && g_weBaseValid) {
+        // A fresh base is already in the target. Later ticks restore its static pixels,
+        // then only the independently scrolling wallpaper shelves are painted again.
+        if (reuseWallpaperBase && !RestoreWePaintBase()) { g_weBaseValid = false; return; }
+        g_hits = g_weBaseHits;
+        g_rt->BeginDraw();
+        g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
+        PaintWeGrid(g_weBaseCx, g_weBaseCw, g_weBaseY);
+        hr = g_rt->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) {
+            g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_topGlassBmp.Reset(); g_topGlassDirty = true; g_frameW = 0; g_frameH = 0;
+            g_weBaseValid = false;
+            return;
+        }
+    }
+
+    if (liveWallpaperSidebar) {
+        // The regular pass already rendered this frame's page without the sidebar.  That
+        // is the sidebar's backdrop source, so copy it here instead of rendering the whole
+        // page a second time (and copying the full frame twice) on every wheel tick.
+        // Do not touch g_bgPixels: popup menus keep their last complete snapshot and are
+        // never open while the wallpaper lanes handle the wheel.
+        ComPtr<IWICBitmapLock> sl;
+        WICRect srect = {0, 0, (INT)g_frameW, (INT)g_frameH};
+        if (SUCCEEDED(g_frameBmp->Lock(&srect, WICBitmapLockRead, &sl))) {
+            UINT sstride = 0, ssize = 0;
+            BYTE* sp = nullptr;
+            if (SUCCEEDED(sl->GetStride(&sstride)) && SUCCEEDED(sl->GetDataPointer(&ssize, &sp)) && sp && ssize >= (size_t)sstride * g_frameH) {
+                g_sidebarBgStride = sstride;
+                g_sidebarBgW = (int)g_frameW;
+                g_sidebarBgH = (int)g_frameH;
+                g_sidebarBgPixels.assign(sp, sp + (size_t)sstride * g_frameH);
+            }
+        }
     }
 
     // ---- pass 2: soft elevation shadow + real blurred snapshot of the app's own pixels
-    GlassBackdrop gb = BuildGlassBackdrop();
-    g_gbX = gb.x; g_gbY = gb.y; g_gbW = gb.w; g_gbH = gb.h;
+    GlassBackdrop gb;
+    if (fastScrollFrame) {
+        gb.x = g_gbX; gb.y = g_gbY; gb.w = g_gbW; gb.h = g_gbH;
+    } else {
+        gb = BuildGlassBackdrop();
+        g_gbX = gb.x; g_gbY = gb.y; g_gbW = gb.w; g_gbH = gb.h;
+    }
     g_rt->BeginDraw();
     g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
+    DrawTopGradientBlur();
+    DrawPageTitle();
     // faint layered halo so the card floats above the white page even when the content behind it is plain white
     for (int i = 6; i >= 1; --i) {
         float d = (float)i * 0.9f;
@@ -3444,15 +4677,18 @@ static void Paint() {
                               kGlassRadius + d, Col(0.0f, 0.0f, 0.0f, 0.020f));
     }
     if (g_glassBmp) {
-        ComPtr<ID2D1Bitmap> bb;
-        if (SUCCEEDED(g_rt->CreateBitmapFromWicBitmap(g_glassBmp.Get(), nullptr, &bb))) {
-            // Clip the blurred snapshot with the card's rounded geometry, not a rectangle:
-            // otherwise its rectangular corners poke out behind the rounded tinted glass.
+        if (!g_glassD2D || g_glassD2DTarget != g_rt.Get() || g_glassD2DSource != g_glassBmp.Get()) {
+            g_glassD2D.Reset();
+            if (SUCCEEDED(g_rt->CreateBitmapFromWicBitmap(g_glassBmp.Get(), nullptr, &g_glassD2D))) {
+                g_glassD2DTarget = g_rt.Get(); g_glassD2DSource = g_glassBmp.Get();
+            }
+        }
+        if (g_glassD2D) {
             ComPtr<ID2D1Layer> blurClip;
             if (PushRoundedClip(gp, kGlassRadius, blurClip)) {
                 D2D1_RECT_F dst = D2D1::RectF(gb.x / g_scale, gb.y / g_scale, (gb.x + gb.w) / g_scale, (gb.y + gb.h) / g_scale);
                 D2D1_RECT_F src = D2D1::RectF(0, 0, (float)gb.w, (float)gb.h);
-                g_rt->DrawBitmap(bb.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src);
+                g_rt->DrawBitmap(g_glassD2D.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src);
                 g_rt->PopLayer();
             }
         }
@@ -3460,7 +4696,7 @@ static void Paint() {
     PaintTrafficAndSidebar();
     hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
-        g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_frameW = 0; g_frameH = 0;
+        g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_topGlassBmp.Reset(); g_topGlassDirty = true; g_frameW = 0; g_frameH = 0;
         return;
     }
     PresentLayered();
@@ -3470,38 +4706,23 @@ static void Paint() {
 // (blurred sidebar backdrop + tint + top sheen), then draw the capsule again.  The rest of
 // the window is never repainted and its backdrop blur is not rebuilt.
 static void PaintSearchOnly() {
-    if (!EnsureTarget() || g_offscreenShot) return;
-    const D2D1_RECT_F gp = SidebarGlassRect();
-    const D2D1_RECT_F sr = SearchFieldRect(gp);
-    const D2D1_RECT_F clip = D2D1::RectF(sr.left - 1.f, sr.top - 1.f, sr.right + 1.f, sr.bottom + 1.f);
-    g_rt->BeginDraw();
-    g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale));
-    g_rt->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    if (g_glassBmp && g_gbW > 0 && g_gbH > 0) {
-        ComPtr<ID2D1Bitmap> bb;
-        if (SUCCEEDED(g_rt->CreateBitmapFromWicBitmap(g_glassBmp.Get(), nullptr, &bb))) {
-            D2D1_RECT_F dst = D2D1::RectF(g_gbX / g_scale, g_gbY / g_scale,
-                                          (g_gbX + g_gbW) / g_scale, (g_gbY + g_gbH) / g_scale);
-            D2D1_RECT_F src = D2D1::RectF(0, 0, (float)g_gbW, (float)g_gbH);
-            g_rt->DrawBitmap(bb.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src);
-        }
-    }
-    FillRect(gp.left, gp.top, gp.right, gp.bottom, Col(0.95f, 0.97f, 1.0f, 0.34f), kGlassRadius);
-    FillRect(gp.left, gp.top, gp.right, gp.top + 96.f, Col(1.0f, 1.0f, 1.0f, 0.11f));
-    PaintSearchField(false);
-    g_rt->PopAxisAlignedClip();
-    HRESULT hr = g_rt->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
-        g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_frameW = 0; g_frameH = 0;
-    }
-    if (g_frameBmp) PresentLayered();
+    if (g_offscreenShot || !g_hwnd) return;
+    // A capsule-only patch would cover the rows with yesterday's flat sidebar and reuse a
+    // stale glass bitmap. Re-run the normal paint so its live front-layer backdrop and
+    // material are both refreshed from the new settings.
+    g_scrollFastPaint = false;
+    g_searchBgValid = false;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 // ------------------------------------------------------------------ input
 
 static void UpdateSliderDrag(float x) {
     const Hit& h = g_dragHit;
-    if (g_dragUid >= 0 && h.kind == H_SLIDER) SetSliderFromHit(h, x);
+    if (g_dragUid >= 0 && h.kind == H_SLIDER) {
+        g_scrollFastPaint = true;   // drag repaints only the live controls, not the whole backdrop
+        SetSliderFromHit(h, x);
+    }
 }
 
 static void PasteClipboard() {
@@ -3530,12 +4751,54 @@ static void PasteClipboard() {
 static void CloseWindow() {
     if (g_dirty) SaveConfig();
     if (g_pgDirty) { SavePopupGlass(); g_pgDirty = false; }
+    if (g_sbgDirty) { SaveSidebarGlass(); g_sbgDirty = false; }
     DestroyWindow(g_hwnd);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
+        if (wp == kStyleScrollTimer) {
+            const ULONGLONG now = GetTickCount64();
+            bool painted = false;
+            if (g_styleScrollAnim) {
+                float dt = g_styleScrollTick ? (float)(now - g_styleScrollTick) * 0.001f : 0.015f;
+                g_styleScrollTick = now;
+                if (dt > 0.05f) dt = 0.05f;
+                // Frame-rate independent exponential ease-out; new wheel events retarget the
+                // same motion without restarting or stacking separate animations.
+                const float k = 1.f - expf(-dt * 22.f);
+                g_styleScrollPos += (g_styleScrollTarget - g_styleScrollPos) * k;
+                if (fabsf(g_styleScrollTarget - g_styleScrollPos) < 0.05f) {
+                    g_styleScrollPos = g_styleScrollTarget;
+                    g_styleScrollAnim = false;
+                }
+                painted = true;
+            }
+            if (StepSmoothScroll(g_searchSmooth, now)) painted = true;
+            if (StepSmoothScroll(g_fontSmooth, now)) painted = true;
+            for (auto& s : g_weSmooth) if (StepSmoothScroll(s, now)) painted = true;
+            if (StepSidebarNavMotion(now)) painted = true;
+            const bool stillAnimating = g_styleScrollAnim || g_searchSmooth.anim || g_fontSmooth.anim || WeLanesAnimating() || SidebarNavAnimating();
+            if (!stillAnimating) {
+                KillTimer(hwnd, kStyleScrollTimer);
+            }
+            if (painted) {
+                // The last animation tick requests one normal paint so labels and rounded corners return.
+                g_scrollFastPaint = stillAnimating;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (wp == kToggleAnimTimer) {
+            const bool stillMoving = StepToggleMotions(GetTickCount64());
+            // Intermediate ticks only move the knob.  The final tick is a normal paint:
+            // it refreshes the static backdrop, preview and rounded corners at the landed state.
+            g_scrollFastPaint = stillMoving;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (!stillMoving) KillTimer(hwnd, kToggleAnimTimer);
+            return 0;
+        }
         if (wp == 1339) {
             KillTimer(hwnd, 1339);
             if (g_jumpUid != 0) {
@@ -3544,25 +4807,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (wp == 1340) {
+            if (ControlMotionActive()) {
+                // Do not let a stale preview timer interrupt a live control animation.
+                SetTimer(hwnd, 1340, 75, nullptr);
+                return 0;
+            }
+            if ((g_page == 3 || g_page == 0) && g_lockPreviewDirty) InvalidateRect(hwnd, nullptr, FALSE);
+            else KillTimer(hwnd, 1340);
+            return 0;
+        }
         if (wp == 1338) {
-            // Live font preview; About refreshes the cache-size readout if the host creates/removes a snapshot.
+            // Font preview follows the real clock; About refreshes its cache-size readout.
             if (g_page == 5) RefreshGuardServiceState(false);
-            if (g_page == 3 || g_page == 5) InvalidateRect(hwnd, nullptr, FALSE);
+            if (g_page == 3) {
+                if (FontPreviewTimeKey() != g_fontPreviewTimeKey) g_lockPreviewDirty = true;
+                if (g_lockPreviewDirty) InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (g_page == 0) {
+                if (FontPreviewTimeKey() != g_stylePreviewTimeKey) g_lockPreviewDirty = true;
+                if (g_lockPreviewDirty) InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (g_page == 5) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
         if (wp == 1337) {
             KillTimer(hwnd, 1337);
-            if (g_dirty || g_pgDirty) {
+            if (g_dirty || g_pgDirty || g_sbgDirty) {
                 const bool glassOnly = g_glassDirtyOnly;
                 if (g_dirty) SaveConfig();
                 if (g_pgDirty) { SavePopupGlass(); g_pgDirty = false; }
+                if (g_sbgDirty) { SaveSidebarGlass(); g_sbgDirty = false; }
                 g_glassDirtyOnly = false;
                 if (!glassOnly) InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
         break;
+    case WM_SYSCOMMAND:
+        // Maximising the settings window is intentionally disabled.
+        if ((wp & 0xFFF0u) == SC_MAXIMIZE) return 0;
+        break;
     case WM_NCHITTEST: {
+        if (g_lockPreviewFull) return HTCLIENT;
         POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd, &p);
         float x = p.x / g_scale, y = p.y / g_scale;
@@ -3596,6 +4883,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_searchPaintPosted = false;
         PaintSearchOnly();
         return 0;
+    case WM_APP + 22:
+        g_weThumbNotify.store(false);
+        if (g_page == 1 && g_cfg.bg_mode == L"we" && !WeLanesAnimating()) {
+            g_scrollFastPaint = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
@@ -3607,7 +4901,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int pw = LOWORD(lp), ph = HIWORD(lp);
         // Per-pixel layered rendering: drop the old frame buffer and let the next paint
         // allocate a WIC bitmap at the new physical size.
-        g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_frameW = 0; g_frameH = 0;
+        g_rt.Reset(); g_brush.Reset(); g_frameBmp.Reset(); g_glassBmp.Reset(); g_topGlassBmp.Reset(); g_topGlassDirty = true; g_frameW = 0; g_frameH = 0;
+        g_lockPreviewBmp.Reset(); g_lockPreviewWic.Reset(); g_lockPreviewDirty = true;
         if (pw > 0 && ph > 0) {
             // The UI keeps its logical 940x760 design but its content column
             // expands when the window is maximized.
@@ -3619,9 +4914,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOVE:
+        g_topGlassDirty = true;
         PositionGlisseOverlay();
         break;
     case WM_MOUSEMOVE: {
+        if (g_lockPreviewFull) return 0;
         float x = GET_X_LPARAM(lp) / g_scale, y = GET_Y_LPARAM(lp) / g_scale;
         if (g_dragUid >= 0) {
             UpdateSliderDrag(x);
@@ -3646,13 +4943,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
         return 0;
     }
+    case WM_SETCURSOR:
+        if (g_lockPreviewFull && LOWORD(lp) == HTCLIENT) {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        break;
     case WM_MOUSELEAVE:
         if (g_hover != -1) {
             g_hover = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    case WM_LBUTTONDBLCLK: {
+        if (g_lockPreviewFull) return 0;
+        float x = GET_X_LPARAM(lp) / g_scale, y = GET_Y_LPARAM(lp) / g_scale;
+        if (g_page == 0 &&
+            x >= g_lockPreviewRect.left && x <= g_lockPreviewRect.right &&
+            y >= g_lockPreviewRect.top && y <= g_lockPreviewRect.bottom) {
+            EnterLockPreviewFullscreen();
+        }
+        return 0;
+    }
     case WM_LBUTTONDOWN: {
+        if (g_lockPreviewFull) return 0;
         SetFocus(hwnd);
         float x = GET_X_LPARAM(lp) / g_scale, y = GET_Y_LPARAM(lp) / g_scale;
         int hi = HitIndexAt(x, y);
@@ -3701,7 +5015,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         switch (h.kind) {
         case H_SIDESEARCH:
-            if (!g_sideFocus) g_searchScroll = 0;
+            if (!g_sideFocus) g_searchScroll = 0; ResetSmoothScroll(g_searchSmooth);
             g_sideFocus = true;
             g_fontFocus = false;
             g_focusId = -1;
@@ -3723,7 +5037,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const SearchResult target = found[h.arg];
             g_sideFocus = false;
             g_sideQuery.clear();
-            g_searchScroll = 0;
+            g_searchScroll = 0; ResetSmoothScroll(g_searchSmooth);
             g_fontFocus = false;
             g_focusId = -1;
             g_hover = -1;
@@ -3786,7 +5100,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_bgIdx = val < 0 ? 0 : (val > 3 ? 3 : val);
                 ApplyBgIdx();
                 g_weLoaded = false;
-                g_weScroll = 0;
+                g_weScroll = 0; ResetWeSmoothScrolls();
             } else if (uid == 27) {
                 if (val < 5) val = 5;
                 if (val > 120) val = 120;
@@ -3804,7 +5118,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case H_TOGGLE:
             if (h.ptr) {
-                *(bool*)h.ptr = !*(bool*)h.ptr;
+                const bool oldOn = *(bool*)h.ptr;
+                *(bool*)h.ptr = !oldOn;
+                StartToggleMotion(h.uid, oldOn, *(bool*)h.ptr);
                 SetDirty();
             }
             return 0;
@@ -3821,7 +5137,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_dragUid = h.uid;
             g_dragHit = h;
             SetCapture(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            KillTimer(hwnd, 1340);
+            g_scrollFastPaint = true;
             SetSliderFromHit(h, x);
             return 0;
         case H_TEXT:
@@ -3890,6 +5207,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     case WM_LBUTTONUP:
+        if (g_lockPreviewFull) return 0;
         if (g_tlDown >= 0) {
             int which = g_tlDown;
             g_tlDown = -1;
@@ -3916,21 +5234,62 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_dragUid = -1;
             g_dragHit = Hit{};
             ReleaseCapture();
+            // One settled normal paint after release refreshes the deferred preview.
+            g_scrollFastPaint = false;
+            g_lockPreviewDirty = true;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_MOUSEWHEEL: {
+        if (g_lockPreviewFull) return 0;
+        {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &p);
+            const float x = p.x / g_scale, y = p.y / g_scale;
+            if (x >= g_sidebarNavViewport.left && x <= g_sidebarNavViewport.right &&
+                y >= g_sidebarNavViewport.top && y <= g_sidebarNavViewport.bottom) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                SidebarNavWheel(-(float)delta * 44.f / (float)WHEEL_DELTA);
+                return 0;
+            }
+        }
+        if (g_page == 0 && g_styleMaxScroll > 0) {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &p);
+            float x = p.x / g_scale, y = p.y / g_scale;
+            if (x >= g_styleCardRect.left && x <= g_styleCardRect.right &&
+                y >= g_styleCardRect.top && y <= g_styleCardRect.bottom) {
+                const float maxScroll = (float)g_styleMaxScroll;
+                if (!g_styleScrollAnim) {
+                    g_styleScrollPos = std::max(0.f, std::min(maxScroll, g_styleScrollPos));
+                    g_styleScrollTarget = g_styleScrollPos;
+                    g_styleScrollTick = GetTickCount64();
+                }
+                const float wheelPx = (float)GET_WHEEL_DELTA_WPARAM(wp) * 0.85f;
+                g_styleScrollTarget = std::max(0.f, std::min(maxScroll, g_styleScrollTarget - wheelPx));
+                if (fabsf(g_styleScrollTarget - g_styleScrollPos) < 0.05f) {
+                    g_styleScrollPos = g_styleScrollTarget;
+                    g_styleScrollAnim = false;
+                    if (!g_searchSmooth.anim && !g_fontSmooth.anim && !WeLanesAnimating()) KillTimer(hwnd, kStyleScrollTimer);
+                } else {
+                    // Keep the existing cadence while a precision touchpad keeps retargeting.
+                    if (!g_styleScrollAnim) {
+                        g_styleScrollAnim = true;
+                        SetTimer(hwnd, kStyleScrollTimer, 15, nullptr);
+                    }
+                }
+                return 0;
+            }
+        }
         if (g_sideFocus && g_searchMaxScroll > 0) {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &p);
             float x = p.x / g_scale, y = p.y / g_scale;
             if (x >= g_searchMenuRect.left && x <= g_searchMenuRect.right &&
                 y >= g_searchMenuRect.top && y <= g_searchMenuRect.bottom) {
-                int steps = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
-                g_searchScroll -= steps;
-                if (g_searchScroll < 0) g_searchScroll = 0;
-                if (g_searchScroll > g_searchMaxScroll) g_searchScroll = g_searchMaxScroll;
-                InvalidateRect(hwnd, nullptr, FALSE);
+                const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                WheelSmoothScroll(g_searchSmooth, -(float)delta * 44.f / (float)WHEEL_DELTA,
+                                  (float)g_searchMaxScroll * 44.f);
                 return 0;
             }
         }
@@ -3938,11 +5297,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &p);
             float x = p.x / g_scale, y = p.y / g_scale;
-            if (x >= g_fontListRect.left && x <= g_fontListRect.right && y >= g_fontListRect.top && y <= g_fontListRect.bottom) {
-                int steps = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
-                g_fontScroll -= steps * 3;
-                if (g_fontScroll < 0) g_fontScroll = 0;
-                InvalidateRect(hwnd, nullptr, FALSE);
+            if (x >= g_fontListRect.left && x <= g_layoutW - 20.f && y >= g_fontListRect.top && y <= g_fontListRect.bottom) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                WheelSmoothScroll(g_fontSmooth, -(float)delta * 30.f / (float)WHEEL_DELTA * 3.f,
+                                  (float)std::max(0, g_fontViewCount - g_fontVisibleRows) * 30.f);
                 return 0;
             }
         }
@@ -3951,30 +5309,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ScreenToClient(hwnd, &p);
             float x = p.x / g_scale, y = p.y / g_scale;
             if (x >= g_weListRect.left && x <= g_weListRect.right && y >= g_weListRect.top && y <= g_weListRect.bottom) {
-                int steps = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
-                g_weScroll -= steps;
-                if (g_weScroll < 0) g_weScroll = 0;
-                if (g_weScroll > g_weMaxScroll) g_weScroll = g_weMaxScroll;
-                InvalidateRect(hwnd, nullptr, FALSE);
+                const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                for (int k = 0; k < 4; ++k) {
+                    const D2D1_RECT_F& lane = g_weLaneWheelRect[k];
+                    if (x >= lane.left && x <= lane.right && y >= lane.top && y <= lane.bottom) {
+                        WheelSmoothScroll(g_weSmooth[k], -(float)delta * g_weRowStep / (float)WHEEL_DELTA,
+                                          g_weLaneMaxScroll[k]);
+                        return 0;
+                    }
+                }
                 return 0;
             }
         }
         break;
     }
     case WM_CHAR: {
+        if (g_lockPreviewFull || (g_escapeAfterPreviewFull && wp == VK_ESCAPE)) return 0;
         if (g_sideFocus) {
             wchar_t ch = (wchar_t)wp;
             if (ch == 8) {
                 if (!g_sideQuery.empty()) g_sideQuery.pop_back();
-                g_searchScroll = 0;
+                g_searchScroll = 0; ResetSmoothScroll(g_searchSmooth);
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (ch == 27 || ch == L'\r') {
                 g_sideFocus = false;
-                g_searchScroll = 0;
+                g_searchScroll = 0; ResetSmoothScroll(g_searchSmooth);
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (ch >= 32 && g_sideQuery.size() < 32) {
                 g_sideQuery.push_back(ch);
-                g_searchScroll = 0;
+                g_searchScroll = 0; ResetSmoothScroll(g_searchSmooth);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -3983,14 +5346,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t ch = (wchar_t)wp;
             if (ch == 8) {
                 if (!g_fontQuery.empty()) g_fontQuery.pop_back();
-                g_fontScroll = 0;
+                g_fontScroll = 0; ResetSmoothScroll(g_fontSmooth);
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (ch == 27 || ch == L'\r') {
                 g_fontFocus = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (ch >= 32 && g_fontQuery.size() < 40) {
                 g_fontQuery.push_back(ch);
-                g_fontScroll = 0;
+                g_fontScroll = 0; ResetSmoothScroll(g_fontSmooth);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -4014,7 +5377,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (ch >= 32 && s->size() < 240) {
                     s->push_back(ch);
                     if (h->uid == 26) g_weLoaded = false;   // edition of the WE folder -> rescan list
-                    if (h->uid == 80) g_weScroll = 0;      // wallpaper search changed -> back to the first row
+                    if (h->uid == 80) g_weScroll = 0; ResetWeSmoothScrolls();      // wallpaper search changed -> back to the first column
                     SetDirty();
                 }
             }
@@ -4039,6 +5402,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_KEYDOWN:
+        if (g_lockPreviewFull) {
+            if (wp == VK_ESCAPE) {
+                g_escapeAfterPreviewFull = true;
+                ExitLockPreviewFullscreen();
+            }
+            return 0;
+        }
+        if (g_escapeAfterPreviewFull && wp == VK_ESCAPE) return 0;
         if (g_fontFocus || g_sideFocus) return 0; // keys are consumed through WM_CHAR while a search box has focus
         if (g_focusId >= 0) {
             if (wp == VK_ESCAPE || wp == VK_RETURN) {
@@ -4059,6 +5430,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == VK_ESCAPE) CloseWindow();
         return 0;
+    case WM_KEYUP:
+        if (wp == VK_ESCAPE) g_escapeAfterPreviewFull = false;
+        break;
     case WM_CLOSE:
         CloseWindow();
         return 0;
@@ -4074,6 +5448,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_ACTIVATE:
+        g_topGlassDirty = true;
         // Repaint the traffic lights (graphite when the window is inactive).
         InvalidateRect(hwnd, nullptr, FALSE);
         PositionGlisseOverlay();
@@ -4081,6 +5456,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         CloseGlisseWebView();
         if (g_wvHwnd) DestroyWindow(g_wvHwnd);
+        if (g_presentDib) { DeleteObject(g_presentDib); g_presentDib = nullptr; }
+        if (g_presentDc) { DeleteDC(g_presentDc); g_presentDc = nullptr; }
+        g_presentBits = nullptr; g_presentW = g_presentH = 0;
         PostQuitMessage(0);
         return 0;
     default:
@@ -4133,6 +5511,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (g_cfg.wp_fps == 24) { g_cfg.wp_fps = 15; SaveConfig(); }
     else if (g_cfg.wp_fps == 48) { g_cfg.wp_fps = 30; SaveConfig(); }
     LoadPopupGlass();
+    LoadSidebarGlass();
     LoadSearchDevGlass();
     g_zh = IsZh(g_cfg);
     g_langIdx = LanguageSelection(g_cfg.language);
@@ -4172,6 +5551,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -4184,7 +5564,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // so the shell/DWM recognises it as a normal app window: minimize/close
     // and maximize/restore can use their native animations, and maximize fills
     // the work area instead of the whole screen.
-    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, kClass, L"MacLockScreenSetting", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, hInst, nullptr);
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, kClass, L"MacLockScreenSetting", WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, 0, 0, 100, 100, nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
     SetTimer(g_hwnd, 1338, 1000, nullptr);
     g_scale = GetDpiForWindow(g_hwnd) / 96.0f;
@@ -4200,6 +5580,15 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     BOOL dark = FALSE;
     DwmSetWindowAttribute(g_hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
 
+    // Thumbnail preloading is independent of the visible pane: start it before the
+    // first frame, so the grid is already warm when the wallpaper page is opened.
+    if (g_cfg.bg_mode == L"we") {
+        LoadWeWallpapers();
+        PreloadWeThumbnails();
+    }
+
+    // Capture the monitor underneath without capturing this window itself.  Exclusive
+    // layered alpha cannot blur the desktop, so the captured real pixels feed the material.
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
     // Glisse/WebView2 controls are disabled; the settings pane uses ordinary native controls.

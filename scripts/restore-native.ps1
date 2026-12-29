@@ -1,4 +1,4 @@
-﻿# Mac-LockScreen 紧急恢复：立刻让系统回到 Windows 原生锁屏/登录界面（需管理员）
+# Mac-LockScreen 紧急恢复：立刻让系统回到 Windows 原生锁屏/登录界面（需管理员）
 #   · 删除凭据提供程序注册（LogonUI 立刻不再加载 MacLockScreenCP）
 #   · 结束正在运行的 Mac-LockScreen 宿主窗口
 #   · 恢复锁屏策略（删除 NoLockScreen=1，或还原安装前的值）
@@ -12,7 +12,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) { Write-Host '请以管理员身份运行。' -ForegroundColor Red; exit 1 }
 
 Write-Host '[1/4] 结束 Mac-LockScreen 宿主…'
-Get-Process MacLockScreen, MacLockScreenConfig -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process MacLockScreen, MacLockScreenSetting -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 Write-Host '[2/4] 停止并删除黑幕守护服务…'
 $svcName = 'MacLockScreenGuard'

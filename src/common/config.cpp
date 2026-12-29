@@ -181,6 +181,9 @@ Config Config::Load(const std::wstring& path) {
         }
     }
     (void)hasFg;   // 输入框材质已有自己的默认值（= 调好的成品参数），不再继承时钟玻璃
+    // The short, neutral retry hint replaced the old red-error wording.  Migrate the previous
+    // built-in default (which earlier builds persisted to config.ini) but keep custom text.
+    if (c.wrong_text == L"密码错误，请重试") c.wrong_text = L"请重试";
     return c;
 }
 
